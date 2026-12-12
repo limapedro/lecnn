@@ -1,0 +1,6 @@
+build/
+*.lecnn
+*.ppm
+.vs/
+*.user
+vulkan-1.dll

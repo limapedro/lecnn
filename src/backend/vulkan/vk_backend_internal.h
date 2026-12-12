@@ -1,0 +1,27 @@
+#pragma once
+#include "lecnn/tensor.h"
+#include <vulkan/vulkan.h>
+typedef struct vk_ctx vk_ctx;
+typedef struct vk_buffer {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    size_t size;
+    struct vk_buffer* next_free; /* pool freelist link when idle */
+    int in_use;
+} vk_buffer;
+vk_ctx* vk_create_ctx(char* name_out, size_t name_cap);
+void vk_destroy_ctx(vk_ctx* ctx);
+vk_buffer* vk_buffer_acquire(vk_ctx* ctx, size_t bytes); /* exact-size reuse */
+void vk_buffer_release(vk_ctx* ctx, vk_buffer* b);        /* returns to pool */
+void vk_buffer_free_all(vk_ctx* ctx);                     /* destroy pool + live */
+lecnn_status vk_upload(vk_ctx* ctx, vk_buffer* dst, const void* host, size_t bytes);
+lecnn_status vk_download(vk_ctx* ctx, const vk_buffer* src, void* host, size_t bytes);
+lecnn_status vk_dispatch_conv(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias,
+                              vk_buffer* out, uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
+                              uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
+                              int32_t ph, int32_t pw, uint32_t relu);
+lecnn_status vk_dispatch_pixelshuffle(vk_ctx* ctx, vk_buffer* in, vk_buffer* out,
+                                      uint32_t n, uint32_t cin, uint32_t h, uint32_t w,
+                                      uint32_t r, uint32_t cout);
+lecnn_status vk_dispatch_relu(vk_ctx* ctx, vk_buffer* buf, uint64_t count, float alpha);
+lecnn_status vk_dispatch_add(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count);

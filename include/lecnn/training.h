@@ -1,0 +1,37 @@
+#pragma once
+#include "lecnn/tensor.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* Training primitives — CPU reference implementations in v0.1.
+ * Vulkan backward kernels + graph autograd are Phase 7 (see README roadmap).
+ * The signatures below are the contract those kernels will implement. */
+
+/* grad_input[i] = grad_out[i] * (in[i] > 0 ? 1 : alpha); in may equal grad_input base only if distinct buffers. */
+void lecnn_backward_relu(const float* input, const float* grad_out, float* grad_input,
+                         int64_t numel, float alpha);
+/* Inverse of PixelShuffle: [N,C*r*r,H,W] -> [N,C,H*r,W*r]. */
+lecnn_status lecnn_backward_pixelshuffle(const float* grad_out, int64_t n, int64_t c,
+                                         int64_t hout, int64_t wout, uint32_t r,
+                                         float* grad_input);
+/* Conv backward (naive reference): grad wrt input, weight, bias. Any output may be NULL.
+ * Shapes must match the forward lecnn_cpu_conv2d call. */
+lecnn_status lecnn_backward_conv2d(const lecnn_tensor* input, const lecnn_tensor* weight,
+                                   const lecnn_tensor* grad_out,
+                                   lecnn_tensor* grad_input, lecnn_tensor* grad_weight,
+                                   lecnn_tensor* grad_bias,
+                                   uint32_t stride_h, uint32_t stride_w,
+                                   int32_t pad_h, int32_t pad_w, uint32_t groups);
+/* L1 loss over numel; grad_out filled with sign(pred-target)/numel if non-NULL. */
+float lecnn_l1_loss_grad(const float* pred, const float* target, int64_t numel, float* grad_out);
+
+typedef struct lecnn_adamw lecnn_adamw;
+lecnn_adamw* lecnn_adamw_create(int64_t num_params, float lr, float beta1, float beta2,
+                                float eps, float weight_decay);
+void lecnn_adamw_destroy(lecnn_adamw* opt);
+/* In-place AdamW step on params with grads. timestep starts at 1. */
+void lecnn_adamw_step(lecnn_adamw* opt, float* params, const float* grads);
+#ifdef __cplusplus
+}
+#endif

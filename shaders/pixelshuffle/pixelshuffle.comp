@@ -1,0 +1,18 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer Input { float in_data[]; };
+layout(set = 0, binding = 3) buffer Output { float out_data[]; };
+layout(push_constant) uniform Push { uint n, cin, h, w, r, cout; } p;
+void main() {
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    uint z = gl_GlobalInvocationID.z;
+    uint hout = p.h * p.r, wout = p.w * p.r;
+    if (z >= p.n * p.cout || oy >= hout || ox >= wout) return;
+    uint c = z % p.cout;
+    uint n = z / p.cout;
+    uint i = oy % p.r, j = ox % p.r;
+    uint ic = ((c * p.r) + i) * p.r + j;
+    out_data[((n * p.cout + c) * hout + oy) * wout + ox] =
+        in_data[((n * p.cin + ic) * p.h + oy / p.r) * p.w + ox / p.r];
+}
