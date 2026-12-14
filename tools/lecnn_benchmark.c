@@ -144,9 +144,9 @@ static void run_coop_gemm(void) {
     vk_ctx* vk = vk_create_ctx(name, sizeof(name));
     if (!vk) { printf("coop GEMM: no Vulkan context\n"); return; }
     if (!vk_has_coop_matrix(vk)) { printf("coop GEMM: VK_KHR_cooperative_matrix pipeline unavailable\n"); vk_destroy_ctx(vk); return; }
-    /* correctness: 64^3 */
+    /* correctness: 64x128x64 (exercises BN128 tiled kernel) */
     {
-        const int M = 64, N = 64, K = 64;
+        const int M = 64, N = 128, K = 64;
         float *A = malloc((size_t)M * K * 4), *B = malloc((size_t)K * N * 4), *C = malloc((size_t)M * N * 4);
         uint16_t *Ah = malloc((size_t)M * K * 2), *Bh = malloc((size_t)K * N * 2);
         uint32_t seed = 5;
@@ -167,7 +167,7 @@ static void run_coop_gemm(void) {
                 double d = fabs(acc - C[i * N + j]); if (d > mx) mx = d;
                 if (d > 1e-3) { bad++; if (first_i < 0) { first_i = i; first_j = j; } }
             }
-            printf("coop GEMM verify 64^3: max diff vs CPU = %g, bad=%d/%d first=(%d,%d)\n", mx, bad, M * N, first_i, first_j);
+            printf("coop GEMM verify 64x128x64: max diff vs CPU = %g, bad=%d/%d first=(%d,%d)\n", mx, bad, M * N, first_i, first_j);
             for (int ii = 0; ii < M; ii += 16) {
                 double acc = 0; for (int k = 0; k < K; k++) acc += (double)A[ii * K + k] * B[k * N + 0];
                 printf("  row %2d col0: got %9.5f expect %9.5f\n", ii, C[ii * N + 0], acc);
