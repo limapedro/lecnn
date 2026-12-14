@@ -57,14 +57,14 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd) {
             int64_t s[4] = { in->shape[0], w->shape[0], ho, wo };
             return lecnn_tensor_resize(out, 4, s);
         }
-        case LECNN_OP_RELU: case LECNN_OP_LEAKY_RELU:
+        case LECNN_OP_RELU: case LECNN_OP_LEAKY_RELU: case LECNN_OP_CLAMP:
             return lecnn_tensor_resize(out, in->dims, in->shape);
         case LECNN_OP_PIXELSHUFFLE: {
             int64_t r = nd->upscale;
             int64_t s[4] = { in->shape[0], in->shape[1] / (r * r), in->shape[2] * r, in->shape[3] * r };
             return lecnn_tensor_resize(out, 4, s);
         }
-        case LECNN_OP_ADD: {
+        case LECNN_OP_ADD: case LECNN_OP_MUL: {
             const lecnn_tensor* b = &g->slots[nd->inputs[1]];
             if (memcmp(in->shape, b->shape, (size_t)in->dims * sizeof(int64_t))) return LECNN_ERR_INVALID_ARGUMENT;
             return lecnn_tensor_resize(out, in->dims, in->shape);
@@ -111,9 +111,9 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
             lecnn_tensor* in = &graph->slots[nd->inputs[0]];
             lecnn_tensor* out = &graph->slots[nd->output];
             /* free host data of transient to save CPU RAM during GPU path */
-            if (nd->op != LECNN_OP_RELU && nd->op != LECNN_OP_LEAKY_RELU) { free(out->data); out->data = NULL; out->size_bytes = (size_t)lecnn_tensor_numel(out) * 4; }
+            if (nd->op != LECNN_OP_RELU && nd->op != LECNN_OP_LEAKY_RELU && nd->op != LECNN_OP_CLAMP) { free(out->data); out->data = NULL; out->size_bytes = (size_t)lecnn_tensor_numel(out) * 4; }
             vk_buffer* outbuf = (vk_buffer*)out->device_buffer;
-            int in_place = (nd->op == LECNN_OP_RELU || nd->op == LECNN_OP_LEAKY_RELU);
+            int in_place = (nd->op == LECNN_OP_RELU || nd->op == LECNN_OP_LEAKY_RELU || nd->op == LECNN_OP_CLAMP);
             if (in_place && in == out) outbuf = (vk_buffer*)in->device_buffer;
             else {
                 if (outbuf && ((vk_buffer*)outbuf)->size != out->size_bytes) { vk_buffer_release(vk, (vk_buffer*)outbuf); outbuf = NULL; }
@@ -124,15 +124,6 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
             if (!inbuf2) return LECNN_ERR_BACKEND;
             switch (nd->op) {
                 case LECNN_OP_CONV2D: {
-                    if (nd->groups != 1) { /* CPU fallback for grouped (e.g. depthwise) */
-                        const lecnn_tensor* w = &graph->slots[nd->weight];
-                        const lecnn_tensor* b = nd->bias != UINT32_MAX ? &graph->slots[nd->bias] : NULL;
-                        if (!in->data) { in->data = (float*)calloc(1, in->size_bytes); vk_download(vk, inbuf2, in->data, in->size_bytes); }
-                        lecnn_status s2 = lecnn_cpu_conv2d(in, w, b, out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
-                        if (s2 != LECNN_OK) return s2;
-                        if (vk_upload(vk, outbuf, out->data, out->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-                        break;
-                    }
                     lecnn_tensor* w = &graph->slots[nd->weight];
                     vk_buffer* wbuf = (vk_buffer*)w->device_buffer;
                     if (!wbuf) {
@@ -153,18 +144,21 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
                     if (vk_dispatch_conv(vk, inbuf2, wbuf, bbuf, outbuf,
                         (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
                         (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
-                        nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->relu) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->relu, nd->groups ? nd->groups : 1) != LECNN_OK) return LECNN_ERR_BACKEND;
                     break;
                 }
-                case LECNN_OP_RELU: case LECNN_OP_LEAKY_RELU: {
+                case LECNN_OP_RELU: case LECNN_OP_LEAKY_RELU: case LECNN_OP_CLAMP: {
                     /* out slot may be distinct; handled by copy below if needed */
                     if (in != out) {
-                        if (vk_upload(vk, outbuf, in->data ? in->data : (out->data = (float*)calloc(1, in->size_bytes)), in->size_bytes) != LECNN_OK && !in->data) return LECNN_ERR_BACKEND;
-                        if (!in->data) { in->data = (float*)calloc(1, in->size_bytes); vk_download(vk, inbuf2, in->data, in->size_bytes); vk_upload(vk, outbuf, in->data, in->size_bytes); }
+                        if (!in->data) { in->data = (float*)calloc(1, in->size_bytes); vk_download(vk, inbuf2, in->data, in->size_bytes); }
+                        if (vk_upload(vk, outbuf, in->data, in->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
                     }
-                    float a = nd->op == LECNN_OP_LEAKY_RELU ? nd->alpha : 0.0f;
-                    if (vk_dispatch_relu(vk, outbuf, (uint64_t)lecnn_tensor_numel(out), a) != LECNN_OK) return LECNN_ERR_BACKEND;
-                    if (in != out && out->data) { /* keep host copy coherent for later CPU fallback */ }
+                    if (nd->op == LECNN_OP_CLAMP) {
+                        if (vk_dispatch_clamp(vk, outbuf, (uint64_t)lecnn_tensor_numel(out), nd->alpha, nd->beta) != LECNN_OK) return LECNN_ERR_BACKEND;
+                    } else {
+                        float a = nd->op == LECNN_OP_LEAKY_RELU ? nd->alpha : 0.0f;
+                        if (vk_dispatch_relu(vk, outbuf, (uint64_t)lecnn_tensor_numel(out), a) != LECNN_OK) return LECNN_ERR_BACKEND;
+                    }
                     break;
                 }
                 case LECNN_OP_PIXELSHUFFLE: {
@@ -173,7 +167,7 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
                         (uint32_t)in->shape[2], (uint32_t)in->shape[3], r, (uint32_t)out->shape[1]) != LECNN_OK) return LECNN_ERR_BACKEND;
                     break;
                 }
-                case LECNN_OP_ADD: {
+                case LECNN_OP_ADD: case LECNN_OP_MUL: {
                     lecnn_tensor* bt = &graph->slots[nd->inputs[1]];
                     vk_buffer* bbuf = (vk_buffer*)bt->device_buffer;
                     if (!bbuf) {
@@ -182,7 +176,10 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
                         if (!bbuf || vk_upload(vk, bbuf, bt->data, bt->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
                         bt->device_buffer = bbuf;
                     }
-                    if (vk_dispatch_add(vk, inbuf2, bbuf, outbuf, (uint64_t)lecnn_tensor_numel(out)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                    lecnn_status ds = nd->op == LECNN_OP_ADD
+                        ? vk_dispatch_add(vk, inbuf2, bbuf, outbuf, (uint64_t)lecnn_tensor_numel(out))
+                        : vk_dispatch_mul(vk, inbuf2, bbuf, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
                     break;
                 }
             }
@@ -225,8 +222,10 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
                 st = lecnn_cpu_relu(out, nd->op == LECNN_OP_LEAKY_RELU ? nd->alpha : 0.0f);
                 break;
             }
+            case LECNN_OP_CLAMP: st = lecnn_cpu_clamp(in, out, nd->alpha, nd->beta); break;
             case LECNN_OP_PIXELSHUFFLE: st = lecnn_cpu_pixelshuffle(in, out, nd->upscale); break;
             case LECNN_OP_ADD: st = lecnn_cpu_add(in, &graph->slots[nd->inputs[1]], out); break;
+            case LECNN_OP_MUL: st = lecnn_cpu_mul(in, &graph->slots[nd->inputs[1]], out); break;
         }
         if (st != LECNN_OK) { ctx->last_execute_ms = now_ms() - t0; return st; }
         for (uint32_t k = 0; k < nd->input_count; k++) {

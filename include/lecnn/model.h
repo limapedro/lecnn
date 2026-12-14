@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 /* Native .lecnn binary format: header, slots (+weight data), nodes.
- * See docs/FORMAT.md. v0.1 = version 1, F32 weights, NCHW. */
+ * See docs/FORMAT.md. Format version 2, F32 weights, NCHW. */
 lecnn_status lecnn_model_save(const lecnn_graph* graph, const char* path);
 lecnn_status lecnn_model_load(lecnn_graph** out, const char* path);
 
@@ -16,6 +16,25 @@ lecnn_status lecnn_model_load(lecnn_graph** out, const char* path);
  * Input/output slot shapes are inferred per execution from the input. */
 lecnn_status lecnn_model_build_espcn(lecnn_graph** out, uint32_t scale,
                                      uint32_t c1, uint32_t c2, uint32_t seed);
+
+/* Append Conv(cin->cout, k, groups, fused ReLU?) with deterministic weights.
+ * Depthwise conv is groups==cin==cout. Exposed for building custom CNNs. */
+lecnn_status lecnn_graph_add_conv(lecnn_graph* g, uint32_t in, uint32_t cin, uint32_t cout,
+                                  uint32_t k, uint32_t groups, uint32_t relu,
+                                  uint32_t* seed, uint32_t* out_slot);
+
+/* Append an EDSR-style residual block:
+ *   y = input + Conv3x3(ReLU(Conv3x3(input)))   (channels preserved)
+ * `channels` is authoritative (input slot shape may be a placeholder). */
+lecnn_status lecnn_model_add_residual_block(lecnn_graph* g, uint32_t input,
+                                            uint32_t channels, uint32_t* seed,
+                                            uint32_t* out_slot);
+
+/* EDSR-lite super-resolution graph:
+ * Conv(3->C) [ResidualBlock x N] Conv(C->3*r^2) PixelShuffle(r) */
+lecnn_status lecnn_model_build_residual_sr(lecnn_graph** out, uint32_t scale,
+                                           uint32_t channels, uint32_t blocks,
+                                           uint32_t seed);
 #ifdef __cplusplus
 }
 #endif

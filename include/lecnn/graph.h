@@ -11,6 +11,8 @@ typedef enum lecnn_op {
     LECNN_OP_PIXELSHUFFLE = 2,
     LECNN_OP_ADD = 3,
     LECNN_OP_LEAKY_RELU = 4,
+    LECNN_OP_MUL = 5,
+    LECNN_OP_CLAMP = 6,
 } lecnn_op;
 
 typedef struct lecnn_node {
@@ -25,7 +27,8 @@ typedef struct lecnn_node {
     int32_t  pad_h, pad_w;
     uint32_t groups;
     uint32_t relu;            /* fused activation for CONV2D */
-    float    alpha;           /* LeakyReLU slope */
+    float    alpha;           /* LeakyReLU slope; Clamp min */
+    float    beta;            /* Clamp max */
     uint32_t upscale;         /* PixelShuffle factor */
 } lecnn_node;
 

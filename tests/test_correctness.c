@@ -119,6 +119,109 @@ int main(void) {
         CHECK(fabs(gw.data[1] - num) < 1e-3, "Conv backward weight grad matches finite diff");
         lecnn_tensor_release(&x); lecnn_tensor_release(&w); lecnn_tensor_release(&b); lecnn_tensor_release(&y); lecnn_tensor_release(&gw); lecnn_tensor_release(&yo);
     }
+    /* 7. Depthwise (grouped) conv + pointwise + PixelShuffle: CPU vs Vulkan */
+    {
+        lecnn_graph* dc = NULL; lecnn_graph* dv = NULL;
+        /* build twice with same seed/input via lambda-like block */
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 8, 12, 12};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 5; lecnn_tensor_fill_random(&g->slots[in], 0.3f, &sd);
+            g->input_slot = in;
+            uint32_t cur, seed = 11;
+            lecnn_graph_add_conv(g, in, 8, 8, 3, 8, 1, &seed, &cur);       /* depthwise */
+            lecnn_graph_add_conv(g, cur, 8, 16, 1, 1, 1, &seed, &cur);     /* pointwise */
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_PIXELSHUFFLE; nd.input_count = 1; nd.inputs[0] = cur;
+            nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.upscale = 2;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: depthwise Vulkan unavailable\n"); lecnn_graph_destroy(g); dv = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "depthwise graph CPU runs" : "depthwise graph Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) dc = g; else dv = g;
+        }
+        if (dc && dv) {
+            double d = maxdiff(&dc->slots[dc->output_slot], &dv->slots[dv->output_slot]);
+            printf("  depthwise CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-4, "Vulkan depthwise conv matches CPU (<1e-4)");
+        }
+        if (dc) lecnn_graph_destroy(dc);
+        if (dv) lecnn_graph_destroy(dv);
+    }
+    /* 8. Residual SR (EDSR-lite): CPU vs Vulkan */
+    {
+        lecnn_graph* rc = NULL; lecnn_graph* rv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = NULL;
+            lecnn_model_build_residual_sr(&g, 2, 16, 2, 42);
+            fill_input(g, 16, 16);
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: residual Vulkan unavailable\n"); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "residual SR CPU runs" : "residual SR Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) rc = g; else rv = g;
+        }
+        if (rc && rv) {
+            double d = maxdiff(&rc->slots[rc->output_slot], &rv->slots[rv->output_slot]);
+            printf("  residual CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-4, "Vulkan residual SR matches CPU (<1e-4)");
+        }
+        if (rc) lecnn_graph_destroy(rc);
+        if (rv) lecnn_graph_destroy(rv);
+    }
+    /* 9. Mul + Clamp graph: CPU vs Vulkan */
+    {
+        lecnn_graph* mc = NULL; lecnn_graph* mv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 4, 8, 8};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 3; lecnn_tensor_fill_random(&g->slots[in], 0.8f, &sd);
+            g->input_slot = in;
+            uint32_t cur, seed = 21;
+            lecnn_graph_add_conv(g, in, 4, 4, 3, 1, 0, &seed, &cur);
+            /* clamp(cur, -0.25, 0.25) -> cslot */
+            uint32_t cslot = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CLAMP; nd.input_count = 1; nd.inputs[0] = cur;
+            nd.weight = nd.bias = UINT32_MAX; nd.output = cslot; nd.alpha = -0.25f; nd.beta = 0.25f;
+            lecnn_graph_add_node(g, &nd);
+            /* mul(cslot, in) -> output (gating-style) */
+            uint32_t o = lecnn_graph_add_slot(g);
+            memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_MUL; nd.input_count = 2; nd.inputs[0] = cslot; nd.inputs[1] = in;
+            nd.weight = nd.bias = UINT32_MAX; nd.output = o;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: mul/clamp Vulkan unavailable\n"); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "mul+clamp graph CPU runs" : "mul+clamp graph Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) mc = g; else mv = g;
+        }
+        if (mc && mv) {
+            double d = maxdiff(&mc->slots[mc->output_slot], &mv->slots[mv->output_slot]);
+            printf("  mul+clamp CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-4, "Vulkan mul+clamp matches CPU (<1e-4)");
+        }
+        if (mc) lecnn_graph_destroy(mc);
+        if (mv) lecnn_graph_destroy(mv);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);

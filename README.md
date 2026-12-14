@@ -44,8 +44,14 @@ baseline to beat, not a claim of beating NCNN/PyTorch.
 
 | Workload | CPU | Vulkan |
 |---|---|---|
-| ESPCN 1280×720 → 5120×2880, scale 4 | — | ~613 ms |
-| Single conv 1×64×128×128, 3×3, +ReLU | ~1961 ms | ~17 ms |
+| ESPCN 1280×720 → 5120×2880, scale 4 | — | ~509 ms |
+| Single conv 1×64×128×128, 3×3, +ReLU | ~1835 ms | ~14.2 ms |
+| Single depthwise conv 1×64×128×128, 3×3 | ~15.4 ms | ~13.3 ms |
+
+Conv uses output-channel blocking ×4 (dense only) and a 16×8 workgroup; that took the
+dense-conv benchmark from ~17 ms to ~14.2 ms. Depthwise GPU is currently only marginally
+faster than CPU at this size — per-dispatch transfer/host-sync dominates the naive kernel;
+a dedicated depthwise kernel with batched dispatch is future work, not a claim.
 
 ## Usage
 
@@ -97,8 +103,10 @@ Key design points:
   their last consumer; Vulkan buffers come from a size-keyed pool so steady-state
   inference does not reallocate per node.
 - **Fused Conv+ReLU** is a single dispatch (`relu` flag in the conv shader).
-- **CPU fallback inside the Vulkan path** for unsupported configurations
-  (e.g. grouped/depthwise conv in v0.1) — correctness first, documented where used.
+- **Grouped convolution (incl. depthwise)** runs on Vulkan via the same conv shader
+  (`groups` push constant); dense conv additionally uses output-channel blocking ×4.
+- Operators so far: Conv2D (dense/grouped/depthwise/1×1), ReLU, LeakyReLU, PixelShuffle,
+  Add, Mul, Clamp — each with CPU reference + Vulkan kernel + golden test where applicable.
 - **`.lecnn` native model format** (see `docs/FORMAT.md`): header, tensor slots with
   weight payloads, graph nodes. Save/load round-trips are covered by tests.
 
@@ -108,7 +116,7 @@ Key design points:
 |---|---|---|
 | 1. Foundation | C11 project, Vulkan init, tensors, allocators, first compute shader | ✅ v0.1 |
 | 2. Inference engine | Graph, shape inference, model loader, CPU+vulkan executors, memory reuse | ✅ v0.1 (core subset) |
-| 3. CNN optimization | Direct/1×1/depthwise conv, fusion, autotuning; bigger operator set | 🚧 direct conv + fused ReLU done |
+| 3. CNN optimization | Direct/1×1/depthwise conv, fusion, autotuning; bigger operator set | 🚧 direct+grouped(depthwise)+1×1 conv on GPU, fused ReLU, Mul/Clamp ops, residual-block & EDSR-lite builders; tiled/Winograd GEMM pending |
 | 4. Advanced inference | Implicit GEMM, Winograd, packed layouts, FP16 paths, pipeline cache tuning | ⏳ |
 | 5. Quantization | INT8 kernels, calibration/PTQ, INT4/FP8/FP4, mixed precision | 🚧 CPU INT8 utilities only |
 | 6. Model ecosystem | ONNX importer, Python bindings, converter tools | ⏳ |

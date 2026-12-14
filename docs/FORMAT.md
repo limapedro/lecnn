@@ -1,11 +1,11 @@
-# `.lecnn` model format — version 1
+# `.lecnn` model format — version 2
 
 Little-endian binary layout written by `lecnn_model_save` / read by `lecnn_model_load`.
 
 ```
 Header
   char[4]  magic "LECN"
-  u32      version = 1
+  u32      version = 2 (v2 adds `beta` to lecnn_node; v1 files are rejected)
   u32      slot_count
   u32      node_count
   u32      input_slot

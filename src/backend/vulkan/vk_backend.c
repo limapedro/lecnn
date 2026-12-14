@@ -5,6 +5,8 @@
 #include "pixelshuffle_comp_spv.h"
 #include "relu_comp_spv.h"
 #include "add_comp_spv.h"
+#include "mul_comp_spv.h"
+#include "clamp_comp_spv.h"
 
 struct vk_ctx {
     VkInstance instance;
@@ -15,7 +17,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_ps, pipe_relu, pipe_add;
+    VkPipeline pipe_conv, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp;
     VkPipelineLayout layout;
     vk_buffer* all; /* every allocation ever made (freelist = !in_use entries) */
 };
@@ -164,19 +166,24 @@ static VkPipeline make_pipeline(vk_ctx* c, const uint32_t* spv, size_t words) {
     vkDestroyShaderModule(c->device, mod, NULL);
     return r == VK_SUCCESS ? pipe : VK_NULL_HANDLE;
 }
-typedef struct { uint32_t n, cin, h, w, cout, kh, kw, sh, sw; int32_t ph, pw; uint32_t relu; } conv_push_t;
+typedef struct { uint32_t n, cin, h, w, cout, kh, kw, sh, sw; int32_t ph, pw; uint32_t relu; uint32_t groups; uint32_t ocb; } conv_push_t;
 typedef struct { uint32_t n, cin, h, w, r, cout; } ps_push_t;
 typedef struct { uint32_t count; float alpha; } relu_push_t;
 typedef struct { uint32_t count; } add_push_t;
+typedef struct { uint32_t count; float lo; float hi; } clamp_push_t;
 
 lecnn_status vk_dispatch_conv(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
                               uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
-                              uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, uint32_t relu) {
-    conv_push_t p = { n, cin, h, wd, cout, kh, kw, sh, sw, ph, pw, relu };
+                              uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, uint32_t relu, uint32_t groups) {
+    uint32_t grp = groups ? groups : 1;
+    /* Output-channel blocking x4 reuses each input load for 4 output channels.
+       Only valid for dense conv (single group, one thread never crosses groups). */
+    uint32_t ocb = (grp == 1 && cout % 4 == 0) ? 4 : 1;
+    conv_push_t p = { n, cin, h, wd, cout, kh, kw, sh, sw, ph, pw, relu, grp, ocb };
     uint32_t hout = (h + 2u * (uint32_t)ph - kh) / sh + 1;
     uint32_t wout = (wd + 2u * (uint32_t)pw - kw) / sw + 1;
     return dispatch(c, c->pipe_conv, in, w, bias, out, &p, sizeof(p),
-                    (wout + 7) / 8, (hout + 7) / 8, n * cout);
+                    (wout + 15) / 16, (hout + 7) / 8, n * (cout / ocb));
 }
 lecnn_status vk_dispatch_pixelshuffle(vk_ctx* c, vk_buffer* in, vk_buffer* out, uint32_t n, uint32_t cin,
                                       uint32_t h, uint32_t w, uint32_t r, uint32_t cout) {
@@ -191,6 +198,14 @@ lecnn_status vk_dispatch_relu(vk_ctx* c, vk_buffer* buf, uint64_t count, float a
 lecnn_status vk_dispatch_add(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count) {
     add_push_t p = { (uint32_t)count };
     return dispatch(c, c->pipe_add, a, b, NULL, out, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+}
+lecnn_status vk_dispatch_mul(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count) {
+    add_push_t p = { (uint32_t)count };
+    return dispatch(c, c->pipe_mul, a, b, NULL, out, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+}
+lecnn_status vk_dispatch_clamp(vk_ctx* c, vk_buffer* buf, uint64_t count, float lo, float hi) {
+    clamp_push_t p = { (uint32_t)count, lo, hi };
+    return dispatch(c, c->pipe_clamp, buf, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
 vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     vk_ctx* c = (vk_ctx*)calloc(1, sizeof(vk_ctx));
@@ -261,7 +276,9 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     c->pipe_ps = make_pipeline(c, pixelshuffle_comp_spv, sizeof(pixelshuffle_comp_spv) / 4);
     c->pipe_relu = make_pipeline(c, relu_comp_spv, sizeof(relu_comp_spv) / 4);
     c->pipe_add = make_pipeline(c, add_comp_spv, sizeof(add_comp_spv) / 4);
-    if (!c->pipe_conv || !c->pipe_ps || !c->pipe_relu || !c->pipe_add) { fprintf(stderr, "[lecnn-vk] pipeline creation failed conv=%p ps=%p relu=%p add=%p\n", (void*)c->pipe_conv, (void*)c->pipe_ps, (void*)c->pipe_relu, (void*)c->pipe_add); vk_destroy_ctx(c); return NULL; }
+    c->pipe_mul = make_pipeline(c, mul_comp_spv, sizeof(mul_comp_spv) / 4);
+    c->pipe_clamp = make_pipeline(c, clamp_comp_spv, sizeof(clamp_comp_spv) / 4);
+    if (!c->pipe_conv || !c->pipe_ps || !c->pipe_relu || !c->pipe_add || !c->pipe_mul || !c->pipe_clamp) { fprintf(stderr, "[lecnn-vk] pipeline creation failed conv=%p ps=%p relu=%p add=%p mul=%p clamp=%p\n", (void*)c->pipe_conv, (void*)c->pipe_ps, (void*)c->pipe_relu, (void*)c->pipe_add, (void*)c->pipe_mul, (void*)c->pipe_clamp); vk_destroy_ctx(c); return NULL; }
     return c;
 }
 void vk_destroy_ctx(vk_ctx* c) {
@@ -272,6 +289,8 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_ps) vkDestroyPipeline(c->device, c->pipe_ps, NULL);
     if (c->pipe_relu) vkDestroyPipeline(c->device, c->pipe_relu, NULL);
     if (c->pipe_add) vkDestroyPipeline(c->device, c->pipe_add, NULL);
+    if (c->pipe_mul) vkDestroyPipeline(c->device, c->pipe_mul, NULL);
+    if (c->pipe_clamp) vkDestroyPipeline(c->device, c->pipe_clamp, NULL);
     if (c->pipe_cache) vkDestroyPipelineCache(c->device, c->pipe_cache, NULL);
     if (c->layout) vkDestroyPipelineLayout(c->device, c->layout, NULL);
     if (g_set_layout) { vkDestroyDescriptorSetLayout(c->device, g_set_layout, NULL); g_set_layout = VK_NULL_HANDLE; }

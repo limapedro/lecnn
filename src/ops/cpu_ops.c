@@ -76,3 +76,25 @@ lecnn_status lecnn_cpu_add(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_t
     for (int64_t i = 0; i < n; i++) out->data[i] = a->data[i] + b->data[i];
     return LECNN_OK;
 }
+lecnn_status lecnn_cpu_mul(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out) {
+    if (!a || !b || !out || !a->data || !b->data) return LECNN_ERR_INVALID_ARGUMENT;
+    if (a->dims != b->dims || memcmp(a->shape, b->shape, (size_t)a->dims * sizeof(int64_t))) return LECNN_ERR_INVALID_ARGUMENT;
+    lecnn_status st = lecnn_tensor_resize(out, a->dims, a->shape);
+    if (st != LECNN_OK) return st;
+    int64_t n = lecnn_tensor_numel(a);
+    for (int64_t i = 0; i < n; i++) out->data[i] = a->data[i] * b->data[i];
+    return LECNN_OK;
+}
+lecnn_status lecnn_cpu_clamp(const lecnn_tensor* in, lecnn_tensor* out, float lo, float hi) {
+    if (!in || !out || !in->data || lo > hi) return LECNN_ERR_INVALID_ARGUMENT;
+    if (in != out) {
+        lecnn_status st = lecnn_tensor_resize(out, in->dims, in->shape);
+        if (st != LECNN_OK) return st;
+    }
+    int64_t n = lecnn_tensor_numel(in);
+    for (int64_t i = 0; i < n; i++) {
+        float v = in->data[i];
+        out->data[i] = v < lo ? lo : (v > hi ? hi : v);
+    }
+    return LECNN_OK;
+}

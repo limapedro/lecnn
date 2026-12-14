@@ -14,6 +14,8 @@ lecnn_status lecnn_cpu_conv2d(const lecnn_tensor* in, const lecnn_tensor* w,
 lecnn_status lecnn_cpu_relu(lecnn_tensor* t, float alpha); /* in-place; alpha=0 -> ReLU */
 lecnn_status lecnn_cpu_pixelshuffle(const lecnn_tensor* in, lecnn_tensor* out, uint32_t r);
 lecnn_status lecnn_cpu_add(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out);
+lecnn_status lecnn_cpu_mul(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out);
+lecnn_status lecnn_cpu_clamp(const lecnn_tensor* in, lecnn_tensor* out, float lo, float hi);
 #ifdef __cplusplus
 }
 #endif
