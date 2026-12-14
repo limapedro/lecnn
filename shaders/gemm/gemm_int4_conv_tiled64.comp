@@ -28,10 +28,13 @@ void load_tile(uint m0, uint n0, uint k0) {
     for (uint idx = tid; idx < 4096u; idx += 256u) {
         uint m = idx >> 6;
         uint k = idx & 63u;
-        uint wi = (m0 + m) * p.ktot + k0 + k;
-        uint word = w_data[wi >> 3];
-        int q = int((word >> ((wi & 7u) * 4u)) & 0xFu);
-        if (q >= 8) q -= 16;
+        int q = 0;
+        if (k0 + k < p.ktot) {
+            uint wi = (m0 + m) * p.ktot + k0 + k;
+            uint word = w_data[wi >> 3];
+            q = int((word >> ((wi & 7u) * 4u)) & 0xFu);
+            if (q >= 8) q -= 16;
+        }
         As[m * 80u + k] = int8_t(q);
     }
     for (uint idx = tid; idx < 4096u; idx += 256u) {
@@ -48,7 +51,7 @@ void load_tile(uint m0, uint n0, uint k0) {
         int iy = int(oy) - p.pad_h + int(ky);
         int ix = int(ox) - p.pad_w + int(kx);
         int8_t v = int8_t(0);
-        if (iy >= 0 && ix >= 0 && iy < int(p.hin) && ix < int(p.win))
+        if (kg < p.ktot && iy >= 0 && ix >= 0 && iy < int(p.hin) && ix < int(p.win))
             v = b_data[(ic * p.hin + uint(iy)) * p.win + uint(ix)];
         Bs[kk * 80u + nn] = v;
     }
@@ -70,7 +73,7 @@ void main() {
     coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Af;
     coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Bf;
 
-    uint nsteps = p.ktot >> 6;
+    uint nsteps = (p.ktot + 63u) >> 6;
     for (uint step = 0; step < nsteps; step++) {
         load_tile(m0, n0, step * 64u);
         barrier();

@@ -29,7 +29,7 @@ void load_tile(uint m0, uint n0, uint k0) {
     for (uint idx = tid; idx < 4096u; idx += 256u) {
         uint m = idx >> 6;
         uint k = idx & 63u;
-        As[m * 72u + k] = w_data[(m0 + m) * p.ktot + k0 + k];
+        As[m * 72u + k] = (k0 + k < p.ktot) ? w_data[(m0 + m) * p.ktot + k0 + k] : float16_t(0.0);
     }
     for (uint idx = tid; idx < 4096u; idx += 256u) {
         uint kk = idx >> 6;          /* within-tile k */
@@ -45,7 +45,7 @@ void load_tile(uint m0, uint n0, uint k0) {
         int iy = int(oy) - p.pad_h + int(ky);
         int ix = int(ox) - p.pad_w + int(kx);
         float16_t v = float16_t(0.0);
-        if (iy >= 0 && ix >= 0 && iy < int(p.hin) && ix < int(p.win))
+        if (kg < p.ktot && iy >= 0 && ix >= 0 && iy < int(p.hin) && ix < int(p.win))
             v = x_data[(ic * p.hin + uint(iy)) * p.win + uint(ix)];
         Bs[kk * 72u + nn] = v;
     }
@@ -67,7 +67,7 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Af;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Bf;
 
-    uint nsteps = p.ktot >> 6;
+    uint nsteps = (p.ktot + 63u) >> 6;
     for (uint step = 0; step < nsteps; step++) {
         load_tile(m0, n0, step * 64u);
         barrier();

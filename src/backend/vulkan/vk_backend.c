@@ -454,7 +454,7 @@ lecnn_status vk_dispatch_conv_gemm_f16(vk_ctx* c, vk_buffer* in, vk_buffer* w, v
     uint32_t wout = win + 2u * (uint32_t)pw - kw + 1;
     uint32_t ktot = cin * kh * kw;
     uint32_t hwout = hout * wout;
-    if ((cout % 64) || (hwout % 64) || (ktot % 64)) return LECNN_ERR_UNSUPPORTED;
+    if ((cout % 64) || (hwout % 64) || (ktot % 16)) return LECNN_ERR_UNSUPPORTED;
     conv_gemm_push_t p = { cout, hwout, ktot, cin, hin, win, hout, wout, kh, kw, ph, pw };
     return dispatch(c, c->pipe_conv_gemm_f16, w, in, NULL, out, NULL, &p, sizeof(p),
                     (cout / 64), (hwout / 64), 1);
@@ -468,7 +468,7 @@ lecnn_status vk_dispatch_conv_gemm_int4(vk_ctx* c, vk_buffer* packedW, vk_buffer
     uint32_t wout = win + 2u * (uint32_t)pw - kw + 1;
     uint32_t ktot = cin * kh * kw;
     uint32_t hwout = hout * wout;
-    if ((cout % 64) || (hwout % 64) || (ktot % 64)) return LECNN_ERR_UNSUPPORTED;
+    if ((cout % 64) || (hwout % 64) || (ktot % 16)) return LECNN_ERR_UNSUPPORTED;
     conv_gemm_push_t p = { cout, hwout, ktot, cin, hin, win, hout, wout, kh, kw, ph, pw };
     return dispatch(c, c->pipe_conv_gemm_int4, packedW, act, NULL, outI32, NULL, &p, sizeof(p),
                     (cout / 64), (hwout / 64), 1);
@@ -530,7 +530,7 @@ lecnn_status vk_dispatch_gemm_coop_f16(vk_ctx* c, vk_buffer* A, vk_buffer* B, vk
         return dispatch(c, c->pipe_gemm_bn128, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 128), 1);
     /* BK64 preferred over BK128 variant: measured within clock variance
        on this machine (2.6-7.4 TFLOPS run-to-run); kept for future tuning. */
-    if (c->subgroup_size >= 64 && c->pipe_gemm_coop_tiled64 && M % 64 == 0 && N % 64 == 0 && K % 64 == 0)
+    if (c->subgroup_size >= 64 && c->pipe_gemm_coop_tiled64 && M % 64 == 0 && N % 64 == 0 && K % 16 == 0)
         return dispatch(c, c->pipe_gemm_coop_tiled64, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 64), 1);
     if (c->pipe_gemm_coop_tiled && M % 64 == 0 && N % 64 == 0 && K % 32 == 0)
         return dispatch(c, c->pipe_gemm_coop_tiled, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 64), 1);

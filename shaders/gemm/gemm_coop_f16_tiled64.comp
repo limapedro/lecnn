@@ -24,16 +24,20 @@ void load_tile(uint m0, uint n0, uint k0) {
     for (uint idx = tid; idx < 1024u; idx += 256u) {
         uint m = idx >> 4;
         uint k4 = idx & 15u;
-        f16vec4 v = a_data[((m0 + m) * p.K + k0) / 4u + k4];
         uint o = m * 72u + k4 * 4u;
-        As[o] = v.x; As[o + 1u] = v.y; As[o + 2u] = v.z; As[o + 3u] = v.w;
+        if (k0 + k4 * 4u < p.K) {
+            f16vec4 v = a_data[((m0 + m) * p.K + k0) / 4u + k4];
+            As[o] = v.x; As[o + 1u] = v.y; As[o + 2u] = v.z; As[o + 3u] = v.w;
+        } else { As[o] = float16_t(0.0); As[o + 1u] = float16_t(0.0); As[o + 2u] = float16_t(0.0); As[o + 3u] = float16_t(0.0); }
     }
     for (uint idx = tid; idx < 1024u; idx += 256u) {
         uint k = idx >> 4;
         uint n4 = idx & 15u;
-        f16vec4 v = b_data[((k0 + k) * p.N + n0) / 4u + n4];
         uint o = k * 72u + n4 * 4u;
-        Bs[o] = v.x; Bs[o + 1u] = v.y; Bs[o + 2u] = v.z; Bs[o + 3u] = v.w;
+        if (k0 + k < p.K) {
+            f16vec4 v = b_data[((k0 + k) * p.N + n0) / 4u + n4];
+            Bs[o] = v.x; Bs[o + 1u] = v.y; Bs[o + 2u] = v.z; Bs[o + 3u] = v.w;
+        } else { Bs[o] = float16_t(0.0); Bs[o + 1u] = float16_t(0.0); Bs[o + 2u] = float16_t(0.0); Bs[o + 3u] = float16_t(0.0); }
     }
 }
 
@@ -53,7 +57,7 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Af;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Bf;
 
-    uint nsteps = p.K >> 6;
+    uint nsteps = (p.K + 63u) >> 6;
     for (uint step = 0; step < nsteps; step++) {
         load_tile(m0, n0, step * 64u);
         barrier();
