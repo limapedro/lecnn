@@ -151,11 +151,19 @@ lecnn_status lecnn_cpu_act(const lecnn_tensor* in, lecnn_tensor* out, int mode) 
     return LECNN_OK;
 }
 lecnn_status lecnn_cpu_pool2d(const lecnn_tensor* in, lecnn_tensor* out, uint32_t kh, uint32_t kw,
-                              uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, int is_max) {
+                              uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, int is_max, int ceil_mode) {
     if (!is4(in) || !out || !in->data || !kh || !kw || !sh || !sw) return LECNN_ERR_INVALID_ARGUMENT;
     int64_t N = in->shape[0], C = in->shape[1], H = in->shape[2], W = in->shape[3];
-    int64_t Ho = (H + 2 * (int64_t)ph - (int64_t)kh) / (int64_t)sh + 1;
-    int64_t Wo = (W + 2 * (int64_t)pw - (int64_t)kw) / (int64_t)sw + 1;
+    int64_t Ho, Wo;
+    if (ceil_mode) {
+        Ho = (H + 2 * (int64_t)ph - (int64_t)kh + (int64_t)sh - 1) / (int64_t)sh + 1;
+        Wo = (W + 2 * (int64_t)pw - (int64_t)kw + (int64_t)sw - 1) / (int64_t)sw + 1;
+        while (Ho > 1 && (Ho - 1) * (int64_t)sh >= H + ph) Ho--;
+        while (Wo > 1 && (Wo - 1) * (int64_t)sw >= W + pw) Wo--;
+    } else {
+        Ho = (H + 2 * (int64_t)ph - (int64_t)kh) / (int64_t)sh + 1;
+        Wo = (W + 2 * (int64_t)pw - (int64_t)kw) / (int64_t)sw + 1;
+    }
     if (Ho <= 0 || Wo <= 0) return LECNN_ERR_INVALID_ARGUMENT;
     int64_t s[4] = {N, C, Ho, Wo};
     lecnn_status st = lecnn_tensor_resize(out, 4, s);
@@ -261,7 +269,7 @@ lecnn_status lecnn_cpu_reshape(const lecnn_tensor* in, lecnn_tensor* out) {
     return LECNN_OK;
 }
 lecnn_status lecnn_cpu_linear(const lecnn_tensor* in, const lecnn_tensor* w, const lecnn_tensor* b, lecnn_tensor* out) {
-    if (!in || !w || !out || in->dims != 2 || w->dims != 4) return LECNN_ERR_INVALID_ARGUMENT;
+    if (!in || !w || !out || !(in->dims == 2 || (in->dims == 4 && in->shape[2] == 1 && in->shape[3] == 1)) || w->dims != 4) return LECNN_ERR_INVALID_ARGUMENT;
     /* weight slot written as [out,in,1,1] by converter (dims padded to 4) */
     int64_t B = in->shape[0], K = in->shape[1], M = w->shape[0];
     if (w->shape[1] != K) return LECNN_ERR_INVALID_ARGUMENT;

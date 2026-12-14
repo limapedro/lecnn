@@ -85,8 +85,16 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
         }
         case LECNN_OP_MAXPOOL2D: case LECNN_OP_AVGPOOL2D: {
             if (in->dims != 4 || !nd->kernel_h || !nd->kernel_w) return LECNN_ERR_INVALID_ARGUMENT;
-            int64_t ho = (in->shape[2] + 2 * nd->pad_h - nd->kernel_h) / (int64_t)nd->stride_h + 1;
-            int64_t wo = (in->shape[3] + 2 * nd->pad_w - nd->kernel_w) / (int64_t)nd->stride_w + 1;
+            int64_t ho, wo;
+            if (nd->groups == 1) { /* ceil_mode: groups field carries the flag for pool ops */
+                ho = (in->shape[2] + 2 * nd->pad_h - nd->kernel_h + (int64_t)nd->stride_h - 1) / (int64_t)nd->stride_h + 1;
+                wo = (in->shape[3] + 2 * nd->pad_w - nd->kernel_w + (int64_t)nd->stride_w - 1) / (int64_t)nd->stride_w + 1;
+                while (ho > 1 && (ho - 1) * (int64_t)nd->stride_h >= in->shape[2] + nd->pad_h) ho--;
+                while (wo > 1 && (wo - 1) * (int64_t)nd->stride_w >= in->shape[3] + nd->pad_w) wo--;
+            } else {
+                ho = (in->shape[2] + 2 * nd->pad_h - nd->kernel_h) / (int64_t)nd->stride_h + 1;
+                wo = (in->shape[3] + 2 * nd->pad_w - nd->kernel_w) / (int64_t)nd->stride_w + 1;
+            }
             if (ho <= 0 || wo <= 0) return LECNN_ERR_INVALID_ARGUMENT;
             int64_t s[4] = { in->shape[0], in->shape[1], ho, wo };
             return device_only ? lecnn_tensor_resize_nodata(out, 4, s) : lecnn_tensor_resize(out, 4, s);
@@ -115,7 +123,8 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
         }
         case LECNN_OP_LINEAR: {
             const lecnn_tensor* w = &g->slots[nd->weight];
-            if (in->dims != 2 || w->shape[1] != in->shape[1]) return LECNN_ERR_INVALID_ARGUMENT;
+            /* inputs may be true 2D [B,K] or padded [B,K,1,1] (converter convention) */
+            if (!(in->dims == 2 || (in->dims == 4 && in->shape[2] == 1 && in->shape[3] == 1)) || w->shape[1] != in->shape[1]) return LECNN_ERR_INVALID_ARGUMENT;
             int64_t s[4] = { in->shape[0], w->shape[0], 1, 1 };
             return device_only ? lecnn_tensor_resize_nodata(out, 2, s) : lecnn_tensor_resize(out, 2, s);
         }
@@ -195,7 +204,19 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
     for (uint32_t i = 0; i < graph->node_count; i++) {
         lecnn_node* nd = &graph->nodes[i];
         lecnn_status st = infer(graph, nd, ctx->backend == LECNN_BACKEND_VULKAN);
-        if (st != LECNN_OK) { ctx->last_execute_ms = now_ms() - t0; return st; }
+        if (st != LECNN_OK) {
+            if (getenv("LECNN_DEBUG")) fprintf(stderr, "[infer] node %u op=%d failed status=%d in_dims=%d in_shape=%lldx%lldx%lldx%lld w_dims=%d w_shape=%lldx%lldx%lldx%lld w_slot=%u\n",
+                i, (int)nd->op, (int)st, graph->slots[nd->inputs[0]].dims,
+                (long long)graph->slots[nd->inputs[0]].shape[0], (long long)graph->slots[nd->inputs[0]].shape[1],
+                (long long)graph->slots[nd->inputs[0]].shape[2], (long long)graph->slots[nd->inputs[0]].shape[3],
+                nd->weight != UINT32_MAX ? graph->slots[nd->weight].dims : -1,
+                nd->weight != UINT32_MAX ? (long long)graph->slots[nd->weight].shape[0] : -1LL,
+                nd->weight != UINT32_MAX ? (long long)graph->slots[nd->weight].shape[1] : -1LL,
+                nd->weight != UINT32_MAX ? (long long)graph->slots[nd->weight].shape[2] : -1LL,
+                nd->weight != UINT32_MAX ? (long long)graph->slots[nd->weight].shape[3] : -1LL,
+                nd->weight);
+            ctx->last_execute_ms = now_ms() - t0; return st;
+        }
     }
 #ifdef LECNN_WITH_VULKAN
     if (ctx->backend == LECNN_BACKEND_VULKAN) {
@@ -834,8 +855,8 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
             case LECNN_OP_MISH: st = lecnn_cpu_act(in, out, 3); break;
             case LECNN_OP_TANH: st = lecnn_cpu_act(in, out, 4); break;
             case LECNN_OP_HARDSWISH: st = lecnn_cpu_act(in, out, 5); break;
-            case LECNN_OP_MAXPOOL2D: st = lecnn_cpu_pool2d(in, out, nd->kernel_h, nd->kernel_w, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, 1); break;
-            case LECNN_OP_AVGPOOL2D: st = lecnn_cpu_pool2d(in, out, nd->kernel_h, nd->kernel_w, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, 0); break;
+            case LECNN_OP_MAXPOOL2D: st = lecnn_cpu_pool2d(in, out, nd->kernel_h, nd->kernel_w, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, 1, (int)nd->groups); break;
+            case LECNN_OP_AVGPOOL2D: st = lecnn_cpu_pool2d(in, out, nd->kernel_h, nd->kernel_w, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, 0, (int)nd->groups); break;
             case LECNN_OP_GLOBAL_AVGPOOL: st = lecnn_cpu_global_avgpool(in, out); break;
             case LECNN_OP_SOFTMAX_CH: st = lecnn_cpu_softmax_ch(in, out); break;
             case LECNN_OP_CHANNEL_AFFINE: {

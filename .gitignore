@@ -18,3 +18,5 @@ tmp_*.onnx
 tmp_*.lecnn
 
 tmp_ncnn*
+
+tmp_smoke*
