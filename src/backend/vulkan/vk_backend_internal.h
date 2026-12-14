@@ -16,6 +16,7 @@ vk_buffer* vk_buffer_acquire(vk_ctx* ctx, size_t bytes); /* exact-size reuse */
 void vk_buffer_release(vk_ctx* ctx, vk_buffer* b);        /* returns to pool */
 void vk_buffer_free_all(vk_ctx* ctx);                     /* destroy pool + live */
 double vk_last_gpu_ms(vk_ctx* ctx);
+void vk_timing_reset(vk_ctx* ctx); /* zero the accumulated GPU time (call before execute) */
 lecnn_status vk_batch_begin(vk_ctx* ctx);
 lecnn_status vk_batch_end(vk_ctx* ctx);
 lecnn_status vk_copy_device(vk_ctx* ctx, vk_buffer* dst, const vk_buffer* src, size_t bytes);

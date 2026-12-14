@@ -156,6 +156,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
 #ifdef LECNN_WITH_VULKAN
     if (ctx->backend == LECNN_BACKEND_VULKAN) {
         vk_ctx* vk = (vk_ctx*)ctx->vk;
+        vk_timing_reset(vk);
         static int prof = -1;
         if (prof < 0) prof = getenv("LECNN_PROFILE") ? 1 : 0;
         double tp = now_ms();

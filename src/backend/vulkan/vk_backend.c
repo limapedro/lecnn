@@ -12,6 +12,7 @@
 #include "gemm_coop_f16_tiled64_comp_spv.h"
 #include "gemm_coop_f16_tiled64k128_comp_spv.h"
 #include "gemm_coop_f16_bn128_comp_spv.h"
+#include "gemm_coop_f16_tile128_comp_spv.h"
 #include "gemm_int4_coop_tiled64_comp_spv.h"
 #include "gemm_conv_f16_tiled64_comp_spv.h"
 #include "gemm_int4_conv_tiled64_comp_spv.h"
@@ -38,12 +39,13 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_int4, pipe_gradw, pipe_gradx, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_int4, pipe_gradw, pipe_gradx, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
     int has_coop_matrix;
     uint32_t subgroup_size;
     VkQueryPool time_pool;
     float timestamp_period_ns;
-    double last_gpu_ms;
+    double last_gpu_ms;    /* accumulated across batch flushes within one execute */
+    double segment_gpu_ms;
     VkPipelineLayout layout;
     vk_buffer* all; /* every allocation ever made (freelist = !in_use entries) */
     /* Batched recording: when batching, uploads/dispatches record into
@@ -224,7 +226,8 @@ lecnn_status vk_batch_end(vk_ctx* c) {
         uint64_t ts[2] = { 0, 0 };
         if (vkGetQueryPoolResults(c->device, c->time_pool, 0, 2, sizeof(ts), ts,
                                   sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] >= ts[0])
-            c->last_gpu_ms = (double)(ts[1] - ts[0]) * c->timestamp_period_ns / 1e6;
+            c->segment_gpu_ms = (double)(ts[1] - ts[0]) * c->timestamp_period_ns / 1e6;
+        c->last_gpu_ms += c->segment_gpu_ms;
     }
     pend_destroy_all(c);
     vkResetDescriptorPool(c->device, c->desc_pool, 0);
@@ -232,6 +235,7 @@ lecnn_status vk_batch_end(vk_ctx* c) {
     return st;
 }
 double vk_last_gpu_ms(vk_ctx* c) { return c ? c->last_gpu_ms : 0.0; }
+void vk_timing_reset(vk_ctx* c) { if (c) c->last_gpu_ms = 0.0; }
 static VkCommandBuffer record_cmd(vk_ctx* c) { return c->batching ? c->batch_cmd : begin_cmd(c); }
 static lecnn_status finish_cmd(vk_ctx* c, VkCommandBuffer cmd) {
     if (c->batching) return LECNN_OK; /* submitted together at batch end */
@@ -526,6 +530,8 @@ lecnn_status vk_dispatch_gemm_coop_f16(vk_ctx* c, vk_buffer* A, vk_buffer* B, vk
                                        uint32_t M, uint32_t N, uint32_t K) {
     if (!vk_has_coop_matrix(c) || (M % 16) || (N % 16) || (K % 16)) return LECNN_ERR_UNSUPPORTED;
     gemm_push_t p = { M, N, K };
+    if (c->subgroup_size >= 64 && c->pipe_gemm_tile128 && M % 128 == 0 && N % 128 == 0 && K % 64 == 0)
+        return dispatch(c, c->pipe_gemm_tile128, A, B, NULL, C, NULL, &p, sizeof(p), (M / 128), (N / 128), 1);
     if (c->subgroup_size >= 64 && c->pipe_gemm_bn128 && M % 64 == 0 && N % 128 == 0 && K % 64 == 0)
         return dispatch(c, c->pipe_gemm_bn128, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 128), 1);
     /* BK64 preferred over BK128 variant: measured within clock variance
@@ -702,6 +708,7 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
         c->pipe_gemm_coop_tiled64 = make_pipeline(c, gemm_coop_f16_tiled64_comp_spv, sizeof(gemm_coop_f16_tiled64_comp_spv) / 4);
         c->pipe_gemm_coop_k128 = make_pipeline(c, gemm_coop_f16_tiled64k128_comp_spv, sizeof(gemm_coop_f16_tiled64k128_comp_spv) / 4);
         c->pipe_gemm_bn128 = make_pipeline(c, gemm_coop_f16_bn128_comp_spv, sizeof(gemm_coop_f16_bn128_comp_spv) / 4);
+        c->pipe_gemm_tile128 = make_pipeline(c, gemm_coop_f16_tile128_comp_spv, sizeof(gemm_coop_f16_tile128_comp_spv) / 4);
     }
     c->pipe_ps = make_pipeline(c, pixelshuffle_comp_spv, sizeof(pixelshuffle_comp_spv) / 4);
     c->pipe_relu = make_pipeline(c, relu_comp_spv, sizeof(relu_comp_spv) / 4);
@@ -753,6 +760,7 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_gemm_coop_tiled64) vkDestroyPipeline(c->device, c->pipe_gemm_coop_tiled64, NULL);
     if (c->pipe_gemm_coop_k128) vkDestroyPipeline(c->device, c->pipe_gemm_coop_k128, NULL);
     if (c->pipe_gemm_bn128) vkDestroyPipeline(c->device, c->pipe_gemm_bn128, NULL);
+    if (c->pipe_gemm_tile128) vkDestroyPipeline(c->device, c->pipe_gemm_tile128, NULL);
     if (c->pipe_ps) vkDestroyPipeline(c->device, c->pipe_ps, NULL);
     if (c->pipe_relu) vkDestroyPipeline(c->device, c->pipe_relu, NULL);
     if (c->pipe_add) vkDestroyPipeline(c->device, c->pipe_add, NULL);
