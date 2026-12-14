@@ -27,6 +27,7 @@ OP_PIXELSHUFFLE = 2
 OP_ADD = 3
 OP_LEAKY_RELU = 4
 OP_CLAMP = 6
+OP_CONCAT = 7
 
 
 def node_bytes(op, inputs, weight, bias, output, stride=(1, 1), pad=(0, 0),
@@ -140,6 +141,18 @@ def convert(onnx_path, out_path):
         elif op == "Add":
             nodes.append(node_bytes(OP_ADD, [slot_of(node.input[0]), slot_of(node.input[1])],
                                     0xFFFFFFFF, 0xFFFFFFFF, out_slot))
+        elif op == "Concat":
+            if int(attrs.get("axis", 1)) != 1:
+                raise ValueError("only channel-axis (axis=1) Concat supported")
+            # fold n-ary concat into pairwise binary concats (LeCNN concat is binary)
+            acc = slot_of(node.input[0])
+            # intermediate outputs of folded concats (except the last = out_slot)
+            for i, nm in enumerate(node.input[1:]):
+                last = i == len(node.input) - 2
+                s = out_slot if last else add_slot(None, LECNN_F32, 4, 0, [1, 1, 1, 1])
+                nodes.append(node_bytes(OP_CONCAT, [acc, slot_of(nm)],
+                                        0xFFFFFFFF, 0xFFFFFFFF, s, axis=1))
+                acc = s
         elif op == "Clip":
             lo = float(attrs.get("min", -3.4e38))
             hi = float(attrs.get("max", 3.4e38))
