@@ -160,12 +160,17 @@ static void run_coop_gemm(void) {
         lecnn_status st = vk_dispatch_gemm_coop_f16(vk, ba, bb, bc, M, N, K);
         if (st == LECNN_OK) {
             vk_download(vk, bc, C, (size_t)M * N * 4);
-            double mx = 0;
+            double mx = 0; int bad = 0, first_i = -1, first_j = -1;
             for (int i = 0; i < M; i++) for (int j = 0; j < N; j++) {
                 double acc = 0; for (int k = 0; k < K; k++) acc += (double)A[i * K + k] * B[k * N + j];
                 double d = fabs(acc - C[i * N + j]); if (d > mx) mx = d;
+                if (d > 1e-3) { bad++; if (first_i < 0) { first_i = i; first_j = j; } }
             }
-            printf("coop GEMM verify 64^3: max diff vs CPU = %g (fp16 inputs, loose tol)\n", mx);
+            printf("coop GEMM verify 64^3: max diff vs CPU = %g, bad=%d/%d first=(%d,%d)\n", mx, bad, M * N, first_i, first_j);
+            for (int ii = 0; ii < M; ii += 16) {
+                double acc = 0; for (int k = 0; k < K; k++) acc += (double)A[ii * K + k] * B[k * N + 0];
+                printf("  row %2d col0: got %9.5f expect %9.5f\n", ii, C[ii * N + 0], acc);
+            }
         } else printf("coop GEMM dispatch failed status %d\n", (int)st);
         free(A); free(B); free(C); free(Ah); free(Bh);
     }

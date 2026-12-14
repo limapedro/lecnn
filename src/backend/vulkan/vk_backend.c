@@ -6,6 +6,8 @@
 #include "conv_tiled_comp_spv.h"
 #include "conv_int4_comp_spv.h"
 #include "gemm_coop_f16_comp_spv.h"
+#include "gemm_coop_f16_tiled_comp_spv.h"
+#include "gemm_coop_f16_tiled64_comp_spv.h"
 #include "pixelshuffle_comp_spv.h"
 #include "relu_comp_spv.h"
 #include "add_comp_spv.h"
@@ -21,8 +23,9 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_int4, pipe_gemm_coop, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp;
     int has_coop_matrix;
+    uint32_t subgroup_size;
     VkQueryPool time_pool;
     float timestamp_period_ns;
     double last_gpu_ms;
@@ -342,6 +345,10 @@ lecnn_status vk_dispatch_gemm_coop_f16(vk_ctx* c, vk_buffer* A, vk_buffer* B, vk
                                        uint32_t M, uint32_t N, uint32_t K) {
     if (!vk_has_coop_matrix(c) || (M % 16) || (N % 16) || (K % 16)) return LECNN_ERR_UNSUPPORTED;
     gemm_push_t p = { M, N, K };
+    if (c->subgroup_size >= 64 && c->pipe_gemm_coop_tiled64 && M % 64 == 0 && N % 64 == 0 && K % 64 == 0)
+        return dispatch(c, c->pipe_gemm_coop_tiled64, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 64), 1);
+    if (c->pipe_gemm_coop_tiled && M % 64 == 0 && N % 64 == 0 && K % 32 == 0)
+        return dispatch(c, c->pipe_gemm_coop_tiled, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 64), 1);
     return dispatch(c, c->pipe_gemm_coop, A, B, NULL, C, NULL, &p, sizeof(p), (M / 16), (N / 16), 1);
 }
 lecnn_status vk_dispatch_pixelshuffle(vk_ctx* c, vk_buffer* in, vk_buffer* out, uint32_t n, uint32_t cin,
@@ -397,6 +404,17 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     free(phys);
     if (chosen == VK_NULL_HANDLE) { fprintf(stderr, "[lecnn-vk] no compute-capable physical device found\n"); vkDestroyInstance(c->instance, NULL); free(c); return NULL; }
     c->physical = chosen; c->queue_family = qfam;
+    c->subgroup_size = 32;
+    {   /* AMD's Vulkan driver often reports subgroupSize=64 (Wave64) even on
+           Wave32-native RDNA3 — kernel variants must match (see tiled64). */
+        VkPhysicalDeviceSubgroupProperties sp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+        VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        props2.pNext = &sp;
+        vkGetPhysicalDeviceProperties2(chosen, &props2);
+        if (sp.subgroupSize && sp.supportedStages) c->subgroup_size = sp.subgroupSize;
+        fprintf(stderr, "[lecnn-vk] subgroup query: size=%u stages=0x%x ops=0x%x\n", sp.subgroupSize, sp.supportedStages, sp.supportedOperations);
+        fprintf(stderr, "[lecnn-vk] subgroupSize=%u\n", c->subgroup_size);
+    }
     VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(chosen, &props);
     if (name_out && name_cap) snprintf(name_out, name_cap, "%s (Vulkan %u.%u)", props.deviceName,
                                        VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion));
@@ -482,7 +500,11 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     c->pipe_conv_tiled = make_pipeline(c, conv_tiled_comp_spv, sizeof(conv_tiled_comp_spv) / 4);
     c->pipe_conv_int4 = make_pipeline(c, conv_int4_comp_spv, sizeof(conv_int4_comp_spv) / 4);
     c->has_coop_matrix = has_coop;
-    if (has_coop) c->pipe_gemm_coop = make_pipeline(c, gemm_coop_f16_comp_spv, sizeof(gemm_coop_f16_comp_spv) / 4);
+    if (has_coop) {
+        c->pipe_gemm_coop = make_pipeline(c, gemm_coop_f16_comp_spv, sizeof(gemm_coop_f16_comp_spv) / 4);
+        c->pipe_gemm_coop_tiled = make_pipeline(c, gemm_coop_f16_tiled_comp_spv, sizeof(gemm_coop_f16_tiled_comp_spv) / 4);
+        c->pipe_gemm_coop_tiled64 = make_pipeline(c, gemm_coop_f16_tiled64_comp_spv, sizeof(gemm_coop_f16_tiled64_comp_spv) / 4);
+    }
     c->pipe_ps = make_pipeline(c, pixelshuffle_comp_spv, sizeof(pixelshuffle_comp_spv) / 4);
     c->pipe_relu = make_pipeline(c, relu_comp_spv, sizeof(relu_comp_spv) / 4);
     c->pipe_add = make_pipeline(c, add_comp_spv, sizeof(add_comp_spv) / 4);
@@ -512,6 +534,8 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_conv_tiled) vkDestroyPipeline(c->device, c->pipe_conv_tiled, NULL);
     if (c->pipe_conv_int4) vkDestroyPipeline(c->device, c->pipe_conv_int4, NULL);
     if (c->pipe_gemm_coop) vkDestroyPipeline(c->device, c->pipe_gemm_coop, NULL);
+    if (c->pipe_gemm_coop_tiled) vkDestroyPipeline(c->device, c->pipe_gemm_coop_tiled, NULL);
+    if (c->pipe_gemm_coop_tiled64) vkDestroyPipeline(c->device, c->pipe_gemm_coop_tiled64, NULL);
     if (c->pipe_ps) vkDestroyPipeline(c->device, c->pipe_ps, NULL);
     if (c->pipe_relu) vkDestroyPipeline(c->device, c->pipe_relu, NULL);
     if (c->pipe_add) vkDestroyPipeline(c->device, c->pipe_add, NULL);

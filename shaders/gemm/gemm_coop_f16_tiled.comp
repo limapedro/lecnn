@@ -1,0 +1,78 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+/* LDS-tiled cooperative-matrix FP16 GEMM.
+ * Block tile 64x64, K-step 32, double-buffered LDS (16 KB of 64 KB budget).
+ * 128 threads = 4 subgroups; subgroup s owns a 32x32 quadrant (2x2 coop tiles).
+ * A:[M,K] row-major f16  B:[K,N] row-major f16  C:[M,N] row-major f32.
+ * Requires M%64==0, N%64==0, K%32==0 (host falls back to naive kernel). */
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer ABuf { float16_t a_data[]; };
+layout(set = 0, binding = 1) readonly buffer BBuf { float16_t b_data[]; };
+layout(set = 0, binding = 3) buffer CBuf { float c_data[]; };
+layout(push_constant) uniform Push { uint M, N, K; } p;
+
+shared float16_t As[2][64 * 32];
+shared float16_t Bs[2][32 * 64];
+
+void load_tile(uint buf, uint m0, uint n0, uint k0) {
+    uint tid = gl_LocalInvocationID.x; /* 0..127 */
+    /* A tile 64x32 = 2048 elems: 16/thread */
+    for (uint idx = tid; idx < 2048u; idx += 128u) {
+        uint m = idx >> 5;         /* /32 */
+        uint k = idx & 31u;
+        As[buf][idx] = a_data[(m0 + m) * p.K + k0 + k];
+    }
+    /* B tile 32x64 = 2048 elems */
+    for (uint idx = tid; idx < 2048u; idx += 128u) {
+        uint k = idx >> 6;         /* /64 */
+        uint n = idx & 63u;
+        Bs[buf][idx] = b_data[(k0 + k) * p.N + n0 + n];
+    }
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint n0 = gl_WorkGroupID.y * 64u;
+    uint sub = gl_LocalInvocationID.x / gl_SubgroupSize;   /* 0..3 (gl_SubgroupID unreliable on some AMD drivers) */
+    uint sm = (sub >> 1) * 32u;            /* subgroup row offset in block */
+    uint sn = (sub & 1u) * 32u;            /* subgroup col offset in block */
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11;
+    for (int i = 0; i < acc00.length(); i++) { acc00[i] = 0.0; acc01[i] = 0.0; acc10[i] = 0.0; acc11[i] = 0.0; }
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Af;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Bf;
+
+    uint nsteps = p.K >> 5;
+    load_tile(0, m0, n0, 0);
+    barrier();
+    for (uint step = 0; step < nsteps; step++) {
+        uint cur = 0u;
+        if (step > 0) { load_tile(0, m0, n0, step * 32u); barrier(); }
+        for (uint kk = 0; kk < 32u; kk += 16u) {
+            /* row tiles (mi=0,1) x col tiles (ni=0,1) */
+            coopMatLoad(Af, As[0], sm * 32u + kk, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(Bf, Bs[0], kk * 64u + sn, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            acc00 = coopMatMulAdd(Af, Bf, acc00);
+            coopMatLoad(Bf, Bs[0], kk * 64u + sn + 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            acc01 = coopMatMulAdd(Af, Bf, acc01);
+
+            coopMatLoad(Af, As[0], (sm + 16u) * 32u + kk, 32u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(Bf, Bs[0], kk * 64u + sn, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            acc10 = coopMatMulAdd(Af, Bf, acc10);
+            coopMatLoad(Bf, Bs[0], kk * 64u + sn + 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+            acc11 = coopMatMulAdd(Af, Bf, acc11);
+        }
+        barrier();
+    }
+    coopMatStore(acc00, c_data, m0 * p.N + sm * p.N + n0 + sn, p.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc01, c_data, m0 * p.N + sm * p.N + n0 + sn + 16u, p.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc10, c_data, m0 * p.N + (sm + 16u) * p.N + n0 + sn, p.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc11, c_data, m0 * p.N + (sm + 16u) * p.N + n0 + sn + 16u, p.N, gl_CooperativeMatrixLayoutRowMajor);
+}
