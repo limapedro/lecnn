@@ -21,8 +21,12 @@ int main(int argc, char** argv) {
     const char* out_path = args(argc, argv, "--out", NULL);
     lecnn_backend_kind backend = !strcmp(be, "cpu") ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
 
+    const char* load_path = args(argc, argv, "--load", NULL);
     lecnn_graph* g = NULL;
-    if (lecnn_model_build_espcn(&g, (uint32_t)scale, 64, 32, 12345) != LECNN_OK) { printf("build failed\n"); return 1; }
+    if (load_path) {
+        if (lecnn_model_load(&g, load_path) != LECNN_OK) { printf("load failed: %s\n", load_path); return 1; }
+        printf("loaded model %s (%u slots, %u nodes)\n", load_path, g->slot_count, g->node_count);
+    } else if (lecnn_model_build_espcn(&g, (uint32_t)scale, 64, 32, 12345) != LECNN_OK) { printf("build failed\n"); return 1; }
     lecnn_tensor* in = &g->slots[g->input_slot];
     int64_t s[4] = { 1, 3, H, W };
     lecnn_tensor_resize(in, 4, s);

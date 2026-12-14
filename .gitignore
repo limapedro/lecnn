@@ -13,3 +13,6 @@ bench_prof.txt
 *.obj
 third_party/
 benchmarks/int4_mapping_tables.txt
+
+tmp_*.onnx
+tmp_*.lecnn
