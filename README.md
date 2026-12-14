@@ -7,10 +7,15 @@ LeCNN is not a PyTorch clone. It is a small execution engine — tensors, a grap
 planner, and GPU compute kernels — built around the handful of operators those workloads
 actually need, with CPU reference implementations as the correctness oracle for every kernel.
 
-**Status: v0.1.0 — first working prototype.** A complete ESPCN super-resolution network
-(Conv→ReLU→Conv→ReLU→Conv→PixelShuffle) runs end-to-end on Vulkan, bit-compared against
-the CPU reference (max diff ~7e-8 in tests). See [Roadmap](#roadmap) for what is and isn't
-implemented yet.
+**Status: v0.1.x — working end-to-end engine with training.** ESPCN, EDSR-lite and
+ESRGAN generators run on Vulkan (CPU↔GPU outputs bit-compared in tests, diffs ~1e-7).
+Precision paths: FP32 tiled conv, FP16 (tiled direct + cooperative-matrix implicit
+GEMM), and INT4-weights×INT8-activations cooperative-matrix GEMM — all verified
+against CPU references. Training: graph backward (CPU reference + GPU FP16 conv
+backward via GEMMs), FP32-master mixed-precision AdamW, L1/MSE/Charbonnier losses,
+and RaGAN alternating G/D updates (smoke-tested on a tiny ESRGAN). See
+[Roadmap](#roadmap) for what is and isn't implemented yet, and `docs/hardware/`
+for the RDNA 1–4 + Vulkan study behind the kernel choices.
 
 ## Quick start
 
@@ -38,30 +43,31 @@ Run the ESPCN demo (720p input, 4× upscale, synthetic weights/input):
 
 ## Measured results (development machine)
 
-AMD Radeon RX 7600, Release build. These are *v0.1 upper bounds* — the direct-convolution
-kernel is naive and every dispatch currently synchronizes with the host. They are a
-baseline to beat, not a claim of beating NCNN/PyTorch.
+AMD Radeon RX 7600 (RDNA3), Release build. GPU column = Vulkan timestamp queries
+(kernel-only); wall includes host upload/download + sync. PyTorch-ROCm measured
+same-day on this machine (`benchmarks/compare_pytorch.py`, torch 2.9.1+rocm7.2.1);
+compare GPU↔GPU. Run-to-run clock variance on this machine is noticeable
+(±30–50% on short kernels) — treat single digits as approximate.
 
-| Workload | CPU | Vulkan (wall) | Vulkan (GPU) | PyTorch-ROCm (GPU) |
-|---|---|---|---|---|
-| ESPCN 1280×720 → 5120×2880, scale 4 | — | ~152 ms | — | FP32 14.5 ms / FP16 8.1 ms |
-| Single conv 1×64×128×128, 3×3, +ReLU | ~1870 ms | ~4.1 ms | **1.51 ms** | FP32 0.179 ms / FP16 0.112 ms |
-| Single depthwise conv 1×64×128×128, 3×3 | ~15.8 ms | ~3.0 ms | **0.42 ms** | FP32 0.391 ms / FP16 0.385 ms |
-| INT4 dense conv (same shapes) | ~1944 ms | ~6.6 ms | 3.02 ms | — |
+| Workload (1×64×128×128 unless noted) | LeCNN GPU | PyTorch-ROCm GPU |
+|---|---|---|
+| Dense conv 3×3 FP32 (tiled direct) | 2.24 ms | 0.179 ms |
+| Dense conv 3×3 FP16 (tiled direct) | 1.26 ms | 0.112 ms |
+| Dense conv 3×3 FP16 (implicit GEMM) | **0.67 ms** | — |
+| Dense conv 3×3 INT4×INT8 implicit GEMM | **0.61 ms** | — |
+| Depthwise conv 3×3 FP32 | 0.40 ms | 0.391 ms |
+| 1×1 conv FP32 / FP16 (coop) / INT4×INT8 (coop) | 0.78 / **0.22 / 0.14 ms** | — |
+| ESPCN 720p→2880p FP32 wall / FP16 GPU | 152 ms wall / 62 ms | FP32 14.5 ms / FP16 8.1 ms |
+| FP16 GEMM 2048³ (coop-matrix, tiled) | 4–7 TFLOPS | hipBLASLt ≈ 28–31 TFLOPS |
 
-PyTorch measured same-day on this machine with `benchmarks/compare_pytorch.py`
-(torch 2.9.1+rocm7.2.1, RX 7600); LeCNN wall includes host upload/download + sync,
-GPU column is from Vulkan timestamp queries, so compare GPU↔GPU.
-
-History of the big wins so far: batched single-submission dispatch; persistent
-staging (HOST_CACHED readback — write-combined download measured 11 ms/4 MB and
-was most of ESPCN's first 550 ms); shared-memory tiled conv + OC-blocking ×4.
-Remaining kernel gap vs PyTorch on dense conv (~8×) is the implicit-GEMM /
-cooperative-matrix work — see `docs/hardware/` for the RDNA/Vulkan study that
-drives it (RDNA3 WMMA 16×16×16 incl. INT4 at ISA level; Vulkan exposes
-FP16/INT8 coop-matrix, INT4 = unpack→dot). INT4 weights are 8× smaller and
-verified bit-comparable to dequantized FP32; the naive INT4 kernel is slower
-than tiled FP32 at cache-resident sizes and needs its tiled version.
+History of the big wins: batched single-submission dispatch; persistent staging
+(HOST_CACHED readback — write-combined download cost 11 ms/4 MB and most of
+ESPCN's first 550 ms); shared-memory tiled conv + OC-blocking ×4;
+cooperative-matrix implicit GEMM for FP16/INT4 (RDNA3 WMMA via
+`VK_KHR_cooperative_matrix`; INT4 unpacks to INT8 in LDS — Vulkan exposes no
+INT4 coop type, see `docs/hardware/VULKAN.md`). Remaining gap vs PyTorch is
+kernel maturity (tile size, double buffering, vectorized loads), not API access.
+INT4 weights are 8× smaller than FP32 (verified vs dequantized reference).
 
 ## Usage
 
@@ -97,26 +103,39 @@ include/lecnn/     public C API (tensor, graph, backend, ops, model, quantizatio
 src/core/          tensor, graph, model (.lecnn format), executor (CPU + Vulkan paths)
 src/ops/           CPU reference operators — the correctness oracle for all kernels
 src/backend/vulkan/ device/queue setup, buffer pool, pipelines, dispatch (SPIR-V embedded)
-src/quantization/  INT8 per-channel quantize/dequantize utilities
-src/training/      CPU-reference backward ops, L1 loss, AdamW optimizer
-shaders/           GLSL compute shaders, compiled to SPIR-V at build time and embedded
+src/quantization/  INT8/INT4 per-channel quantize/dequantize utilities
+src/training/      graph trainer (FP32-master AdamW, FP16-packable compute weights,
+                   L1/MSE/Charbonnier + RaGAN losses, GPU FP16 conv backward)
+shaders/           GLSL compute shaders (conv tiled/FP16, coop-matrix GEMM FP16/INT4,
+                   implicit conv, backward GEMMs, elementwise), compiled to SPIR-V
+                   at build time and embedded
 examples/          espcn_demo
-tools/             lecnn_benchmark (single-conv CPU vs Vulkan)
-tests/             correctness suite: CPU↔Vulkan golden, .lecnn round-trip, gradcheck, AdamW
+tools/             lecnn_benchmark (per-op CPU vs Vulkan GPU-time + coop GEMM)
+benchmarks/        compare_pytorch.py / rocm_ceiling.py (PyTorch-ROCm references)
+tests/             correctness suite (22 groups): CPU↔Vulkan goldens for every kernel
+                   path, .lecnn round-trip, gradcheck, INT4/FP16, training, RaGAN smoke
 ```
 
 Key design points:
 
-- **Canonical logical layout NCHW, FP32 reference.** Other dtypes/layouts are declared
-  in the API (`lecnn_dtype`, `lecnn_layout`) but only F32/NCHW kernels exist in v0.1.
-- **Graph executor with liveness-based reuse.** Intermediate tensors are freed after
-  their last consumer; Vulkan buffers come from a size-keyed pool so steady-state
-  inference does not reallocate per node.
-- **Fused Conv+ReLU** is a single dispatch (`relu` flag in the conv shader).
-- **Grouped convolution (incl. depthwise)** runs on Vulkan via the same conv shader
-  (`groups` push constant); dense conv additionally uses output-channel blocking ×4.
-- Operators so far: Conv2D (dense/grouped/depthwise/1×1), ReLU, LeakyReLU, PixelShuffle,
-  Add, Mul, Clamp — each with CPU reference + Vulkan kernel + golden test where applicable.
+- **Canonical logical layout NCHW.** FP32 is the reference; FP16 and INT4-weight
+  paths are first-class (executor auto-converts activations between dtypes via
+  scratch convert kernels, so mixed graphs compose).
+- **Graph executor with liveness-based reuse + batched dispatch.** One Vulkan
+  submission per graph execution; intermediate buffers come from a size-keyed
+  pool. Weight uploads are versioned (`lecnn_tensor_mark_dirty`) so training
+  updates reach the device without leaking pool buffers.
+- **Precision paths for conv** (auto-selected per node, CPU oracle-verified):
+  FP32 direct/tiled · FP16 tiled direct · FP16 coop-matrix implicit GEMM ·
+  INT4×INT8 coop-matrix implicit GEMM (nibbles unpacked to INT8 in LDS) ·
+  INT4×FP32 naive kernel · grouped/depthwise direct. Fused Conv+ReLU where the
+  kernel supports it; bias epilogue kernels otherwise.
+- Operators: Conv2D (all variants above), ReLU, LeakyReLU, PixelShuffle, Add, Mul,
+  Clamp, Concat — each with CPU reference + Vulkan kernel + golden test.
+- **Training**: activation-saving forward, reverse-mode graph backward
+  (CPU reference for all ops; GPU GEMM backward for eligible FP16 convs),
+  FP32 master weights + AdamW, L1/MSE/Charbonnier losses, RaGAN alternating
+  G/D updates via accumulate/apply + custom output gradients.
 - **`.lecnn` native model format** (see `docs/FORMAT.md`): header, tensor slots with
   weight payloads, graph nodes. Save/load round-trips are covered by tests.
 
@@ -126,16 +145,16 @@ Key design points:
 |---|---|---|
 | 1. Foundation | C11 project, Vulkan init, tensors, allocators, first compute shader | ✅ v0.1 |
 | 2. Inference engine | Graph, shape inference, model loader, CPU+vulkan executors, memory reuse | ✅ v0.1 (core subset) |
-| 3. CNN optimization | Direct/1×1/depthwise conv, fusion, autotuning; bigger operator set | 🚧 direct+grouped(depthwise)+1×1 conv on GPU, fused ReLU, Mul/Clamp ops, residual-block & EDSR-lite builders; tiled/Winograd GEMM pending |
-| 4. Advanced inference | Implicit GEMM, Winograd, packed layouts, FP16 paths, pipeline cache tuning | ⏳ |
-| 5. Quantization | INT8 kernels, calibration/PTQ, INT4/FP8/FP4, mixed precision | 🚧 INT4 weight-only GPU kernel (verified vs dequantized FP32) + CPU INT8/INT4 quantizers; FP16 path next |
-| 6. Model ecosystem | ONNX importer, Python bindings, converter tools | ⏳ |
-| 7. Training | Vulkan backward kernels, autograd graph, FP16+FP32-master training, QAT | 🚧 CPU reference backward + AdamW |
-| 8. Extreme optimization | Per-arch kernels, auto precision selection, autotuning, multi-device | ⏳ |
+| 3. CNN optimization | Direct/1×1/depthwise conv, fusion, autotuning; bigger operator set | 🚧 tiled direct + grouped + fused ReLU, OC-blocking, Mul/Clamp/Concat, EDSR-lite + ESRGAN builders |
+| 4. Advanced inference | Implicit GEMM, Winograd, packed layouts, FP16 paths, pipeline cache tuning | 🚧 implicit GEMM (FP16 + INT4×INT8) done; bigger tiles/double-buffering/vectorized loads + Winograd pending |
+| 5. Quantization | INT8 kernels, calibration/PTQ, INT4/FP8/FP4, mixed precision | 🚧 INT4×INT8 coop GEMM + FP16 paths done; calibration tooling, FP8/FP4, QAT pending |
+| 6. Model ecosystem | ONNX importer, Python bindings, converter tools | ⏳ (.lecnn native format done) |
+| 7. Training | Vulkan backward kernels, autograd graph, FP16+FP32-master training, QAT | 🚧 graph trainer + GPU FP16 conv backward + RaGAN alternating updates done; perceptual/SSIM losses, QAT pending |
+| 8. Extreme optimization | Per-arch kernels, auto precision selection, autotuning, multi-device | ⏳ (subgroup-size-adaptive dispatch done) |
 
-Nothing in later phases is claimed as done. Benchmarks against NCNN/PyTorch/ONNX Runtime
-under identical hardware/precision/quality are a project goal (§8 of the design proposal),
-not a v0.1 result.
+Benchmarks vs PyTorch-ROCm on identical hardware are in
+`benchmarks/compare_pytorch.py` (same-day measured, RX 7600). NCNN/ONNX Runtime
+comparisons on this machine are not yet done — not claimed.
 
 ## Hardware study
 
