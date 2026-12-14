@@ -442,6 +442,48 @@ static lecnn_status run_espcn_fp16(int64_t W, int64_t H, int iters) {
     lecnn_graph_destroy(g);
     return st;
 }
+/* ESRGAN (C=32, blocks=4, scale4) at 720p: F32 graph vs FP16-converted weights. */
+static lecnn_status run_esrgan(int64_t W, int64_t H, int iters, int fp16) {
+    lecnn_graph* g = NULL;
+    if (lecnn_model_build_esrgan(&g, 4, 32, 4, 42) != LECNN_OK) return LECNN_ERR_INVALID_MODEL;
+    if (fp16) { /* convert weight slots F32 -> packed F16 in place */
+        for (uint32_t s = 0; s < g->slot_count; s++) {
+            lecnn_tensor* t = &g->slots[s];
+            if (!(t->flags & LECNN_TENSOR_WEIGHT) || t->dims != 4 || t->shape[0] < 2) continue;
+            if (t->shape[2] == 1 && t->shape[3] == 1 && t->shape[1] == 1) continue; /* bias */
+            int64_t n = lecnn_tensor_numel(t);
+            float* old = t->data;
+            uint16_t* h = (uint16_t*)malloc((size_t)n * 2);
+            for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(old[i]);
+            free(old);
+            t->data = (float*)h;
+            t->dtype = LECNN_F16;
+            t->size_bytes = (size_t)n * 2;
+        }
+    }
+    lecnn_tensor* in = &g->slots[g->input_slot];
+    int64_t ish[4] = { 1, 3, H, W };
+    lecnn_tensor_resize(in, 4, ish);
+    for (int64_t c = 0; c < 3; c++)
+        for (int64_t y = 0; y < H; y++)
+            for (int64_t x = 0; x < W; x++)
+                in->data[((c * H) + y) * W + x] = (float)(x % 256) / 255.0f * 0.5f + (float)(y % 256) / 255.0f * 0.25f;
+    lecnn_context* ctx = NULL;
+    lecnn_status st = lecnn_context_create(&ctx, LECNN_BACKEND_VULKAN);
+    if (st) { lecnn_graph_destroy(g); return st; }
+    double tot = 0;
+    for (int i = 0; i < iters; i++) {
+        st = lecnn_graph_execute(ctx, g);
+        if (st) { printf("esrgan execute failed status=%d at iter %d\n", (int)st, i); break; }
+        tot += lecnn_context_last_execute_ms(ctx);
+    }
+    printf("esrgan-%s C=32 blocks=4 %lldx%lld->%lldx%lld: avg %.2f ms/iter (wall) gpu=%.2f ms\n",
+           fp16 ? "fp16" : "fp32", (long long)W, (long long)H, (long long)W * 4, (long long)H * 4,
+           iters ? tot / iters : 0, lecnn_context_last_gpu_ms(ctx));
+    lecnn_context_destroy(ctx);
+    lecnn_graph_destroy(g);
+    return st;
+}
 int main(int argc, char** argv) {
     int iters = 20;
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--iters")) iters = atoi(argv[i + 1]);
@@ -464,6 +506,9 @@ int main(int argc, char** argv) {
     if (run_f16_3x3_be(LECNN_BACKEND_VULKAN, iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_int4_1x1_k(iters, &b, 1) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_int4_1x1_k(iters, &b, 3) != LECNN_OK) printf("Vulkan unavailable.\n");
+    printf("-- ESRGAN end-to-end (640x360: 720p exceeds exact-fit pool memory, see vk_backend buffer pool note) --\n");
+    if (run_esrgan(640, 360, 2, 0) != LECNN_OK) printf("ESRGAN FP32 unavailable.\n");
+    if (run_esrgan(640, 360, 2, 1) != LECNN_OK) printf("ESRGAN FP16 unavailable.\n");
     printf("-- ESPCN end-to-end FP16 --\n");
     if (run_espcn_fp16(1280, 720, iters > 3 ? 3 : iters) != LECNN_OK) printf("Vulkan unavailable.\n");
 #ifdef LECNN_WITH_VULKAN

@@ -5,6 +5,7 @@
 #include "conv_comp_spv.h"
 #include "conv_tiled_comp_spv.h"
 #include "conv_tiled_f16_comp_spv.h"
+#include "conv_f16_direct_comp_spv.h"
 #include "conv_int4_comp_spv.h"
 #include "gemm_coop_f16_comp_spv.h"
 #include "gemm_coop_f16_tiled_comp_spv.h"
@@ -37,7 +38,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_int4, pipe_gradw, pipe_gradx, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_int4, pipe_gradw, pipe_gradx, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
     int has_coop_matrix;
     uint32_t subgroup_size;
     VkQueryPool time_pool;
@@ -83,13 +84,14 @@ static vk_buffer* buffer_create(vk_ctx* c, size_t bytes) {
     bi.size = bytes;
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(c->device, &bi, NULL, &b->buffer) != VK_SUCCESS) { free(b); return NULL; }
+    if (vkCreateBuffer(c->device, &bi, NULL, &b->buffer) != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkCreateBuffer failed: bytes=%zu\n", bytes); free(b); return NULL; }
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(c->device, b->buffer, &mr);
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     ai.allocationSize = mr.size;
     ai.memoryTypeIndex = find_memory(c->physical, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &ai, NULL, &b->memory) != VK_SUCCESS) {
+        fprintf(stderr, "[lecnn-vk] buffer alloc failed: bytes=%zu memtype=%u\n", bytes, ai.memoryTypeIndex);
         vkDestroyBuffer(c->device, b->buffer, NULL); free(b); return NULL;
     }
     vkBindBufferMemory(c->device, b->buffer, b->memory, 0);
@@ -97,6 +99,12 @@ static vk_buffer* buffer_create(vk_ctx* c, size_t bytes) {
     return b;
 }
 vk_buffer* vk_buffer_acquire(vk_ctx* c, size_t bytes) {
+    /* Exact-size reuse only: best-fit (size >= requested) was tried and
+       corrupted results (oversized buffers alias descriptor ranges across
+       batched dispatches). Known limitation: the pool retains every distinct
+       size ever allocated, so very large graphs (e.g. RRDB at 720p) can
+       exhaust VRAM across distinct activation sizes; an arena/sub-allocator
+       is future work. */
     for (vk_buffer* b = c->all; b; b = b->next_free)
         if (!b->in_use && b->size == bytes) { b->in_use = 1; return b; }
     return buffer_create(c, bytes);
@@ -348,12 +356,26 @@ lecnn_status vk_dispatch_conv(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer*
 lecnn_status vk_dispatch_conv_tiled_f16(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
                                         uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
                                         uint32_t kh, uint32_t kw, int32_t ph, int32_t pw, uint32_t relu) {
-    if (!c->pipe_conv_tiled_f16 || kh > 5 || kw > 5 || cout % 4) return LECNN_ERR_UNSUPPORTED;
+    if (!c->pipe_conv_tiled_f16) { fprintf(stderr, "[lecnn-vk] tiled_f16 pipeline is NULL (creation failed?)\n"); return LECNN_ERR_UNSUPPORTED; }
+    if (kh > 5 || kw > 5 || cout % 4) return LECNN_ERR_UNSUPPORTED;
     conv_push_t p = { n, cin, h, wd, cout, kh, kw, 1, 1, ph, pw, relu, 1, 4 };
     uint32_t hout = (h + 2u * (uint32_t)ph - kh) + 1;
     uint32_t wout = (wd + 2u * (uint32_t)pw - kw) + 1;
-    return dispatch(c, c->pipe_conv_tiled_f16, in, w, bias, out, NULL, &p, sizeof(p),
+    lecnn_status st = dispatch(c, c->pipe_conv_tiled_f16, in, w, bias, out, NULL, &p, sizeof(p),
                     (wout + 15) / 16, (hout + 7) / 8, n * (cout / 4));
+    if (st != LECNN_OK) fprintf(stderr, "[lecnn-vk] tiled_f16 dispatch failed status=%d cout=%u kh=%u kw=%u\n", (int)st, cout, kh, kw);
+    return st;
+}
+lecnn_status vk_dispatch_conv_f16_direct(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
+                                         uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
+                                         uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
+                                         int32_t ph, int32_t pw, uint32_t relu, uint32_t groups) {
+    if (!c->pipe_conv_f16_direct) return LECNN_ERR_UNSUPPORTED;
+    conv_push_t p = { n, cin, h, wd, cout, kh, kw, sh, sw, ph, pw, relu, groups ? groups : 1, 1 };
+    uint32_t hout = (h + 2u * (uint32_t)ph - kh) / sh + 1;
+    uint32_t wout = (wd + 2u * (uint32_t)pw - kw) / sw + 1;
+    return dispatch(c, c->pipe_conv_f16_direct, in, w, bias, out, NULL, &p, sizeof(p),
+                    (wout + 15) / 16, (hout + 7) / 8, n * cout);
 }
 lecnn_status vk_dispatch_conv_int4(vk_ctx* c, vk_buffer* in, vk_buffer* wpacked, vk_buffer* scales,
                                    vk_buffer* bias, vk_buffer* out,
@@ -541,10 +563,13 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     /* Probe FP16 shader arithmetic + cooperative matrix (RDNA3 WMMA) support,
        and enable shaderFloat16 when available for FP16 kernels. */
     VkPhysicalDeviceShaderFloat16Int8FeaturesKHR f16feats = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
+    VkPhysicalDevice16BitStorageFeatures sup16bit = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
+    f16feats.pNext = &sup16bit;
     VkPhysicalDeviceFeatures2 feats2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     feats2.pNext = &f16feats;
     vkGetPhysicalDeviceFeatures2(chosen, &feats2);
     int has_fp16 = f16feats.shaderFloat16 ? 1 : 0;
+    int has_16bit_storage = sup16bit.storageBuffer16BitAccess ? 1 : 0;
     int has_int8 = f16feats.shaderInt8 ? 1 : 0;
     uint32_t next = 0; vkEnumerateDeviceExtensionProperties(chosen, NULL, &next, NULL);
     VkExtensionProperties* exts = (VkExtensionProperties*)malloc(next * sizeof(VkExtensionProperties));
@@ -585,8 +610,10 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
     qci.queueFamilyIndex = qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
-    if (has_fp16 && has_coop) { enable16.pNext = &enablecoop; dci.pNext = &enable16; }
-    else if (has_fp16) dci.pNext = &enable16;
+    VkPhysicalDevice16BitStorageFeatures enable16bit = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
+    enable16bit.storageBuffer16BitAccess = (has_fp16 && has_16bit_storage) ? VK_TRUE : VK_FALSE;
+    if (has_fp16 && has_coop) { enablecoop.pNext = &enable16bit; enable16.pNext = &enablecoop; dci.pNext = &enable16; }
+    else if (has_fp16) { enable16.pNext = &enable16bit; dci.pNext = &enable16; }
     else if (has_coop) dci.pNext = &enablecoop;
     if (has_coop) { dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = has_coop ? dev_exts : NULL; }
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
@@ -619,6 +646,7 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     c->pipe_conv = make_pipeline(c, conv_comp_spv, sizeof(conv_comp_spv) / 4);
     c->pipe_conv_tiled = make_pipeline(c, conv_tiled_comp_spv, sizeof(conv_tiled_comp_spv) / 4);
     if (has_fp16) c->pipe_conv_tiled_f16 = make_pipeline(c, conv_tiled_f16_comp_spv, sizeof(conv_tiled_f16_comp_spv) / 4);
+    if (has_fp16) c->pipe_conv_f16_direct = make_pipeline(c, conv_f16_direct_comp_spv, sizeof(conv_f16_direct_comp_spv) / 4);
     c->pipe_conv_int4 = make_pipeline(c, conv_int4_comp_spv, sizeof(conv_int4_comp_spv) / 4);
     c->has_coop_matrix = has_coop;
     if (has_coop) {
@@ -671,6 +699,7 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_conv) vkDestroyPipeline(c->device, c->pipe_conv, NULL);
     if (c->pipe_conv_tiled) vkDestroyPipeline(c->device, c->pipe_conv_tiled, NULL);
     if (c->pipe_conv_tiled_f16) vkDestroyPipeline(c->device, c->pipe_conv_tiled_f16, NULL);
+    if (c->pipe_conv_f16_direct) vkDestroyPipeline(c->device, c->pipe_conv_f16_direct, NULL);
     if (c->pipe_conv_int4) vkDestroyPipeline(c->device, c->pipe_conv_int4, NULL);
     if (c->pipe_gemm_coop) vkDestroyPipeline(c->device, c->pipe_gemm_coop, NULL);
     if (c->pipe_gemm_coop_tiled) vkDestroyPipeline(c->device, c->pipe_gemm_coop_tiled, NULL);

@@ -40,6 +40,7 @@ if(LECNN_WITH_VULKAN)
       "convolution/conv.comp:conv_comp_spv"
       "convolution/conv_tiled.comp:conv_tiled_comp_spv"
       "convolution/conv_tiled_f16.comp:conv_tiled_f16_comp_spv"
+      "convolution/conv_f16_direct.comp:conv_f16_direct_comp_spv"
       "convolution/conv_int4.comp:conv_int4_comp_spv"
       "gemm/gemm_coop_f16.comp:gemm_coop_f16_comp_spv"
       "gemm/gemm_coop_f16_tiled.comp:gemm_coop_f16_tiled_comp_spv"

@@ -91,8 +91,8 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
  * buffer when the tensor version is unchanged, re-uploads after mark_dirty. */
 static vk_buffer* upload_weight(vk_ctx* vk, lecnn_tensor* t) {
     vk_buffer* b = (vk_buffer*)t->device_buffer;
-    if (b && t->device_version == t->version && b->size == t->size_bytes) return b;
-    if (!b || b->size != t->size_bytes) {
+    if (b && t->device_version == t->version && b->size >= t->size_bytes) return b;
+    if (!b || b->size < t->size_bytes) {
         if (b) vk_buffer_release(vk, b);
         b = vk_buffer_acquire(vk, t->size_bytes);
         t->device_buffer = b;
@@ -164,7 +164,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
         /* upload input + weights lazily; persistent weights cached in device_buffer */
         lecnn_tensor* inp = &graph->slots[graph->input_slot];
         vk_buffer* inbuf = inp->device_buffer;
-        if (!inbuf || ((vk_buffer*)inbuf)->size != inp->size_bytes) {
+        if (!inbuf || ((vk_buffer*)inbuf)->size < inp->size_bytes) {
             if (inbuf) vk_buffer_release(vk, (vk_buffer*)inbuf);
             inbuf = vk_buffer_acquire(vk, inp->size_bytes);
             if (!inbuf) return LECNN_ERR_BACKEND;
@@ -175,6 +175,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
             lecnn_node* nd = &graph->nodes[i];
             lecnn_tensor* in = &graph->slots[nd->inputs[0]];
             lecnn_tensor* out = &graph->slots[nd->output];
+            double node_t0 = now_ms();
             /* free host data of transient to save CPU RAM during GPU path */
             if (!save_acts && nd->op != LECNN_OP_RELU && nd->op != LECNN_OP_LEAKY_RELU && nd->op != LECNN_OP_CLAMP) {
                 free(out->data); out->data = NULL;
@@ -186,7 +187,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
             int in_place = (nd->op == LECNN_OP_RELU || nd->op == LECNN_OP_LEAKY_RELU || nd->op == LECNN_OP_CLAMP);
             if (in_place && in == out) outbuf = (vk_buffer*)in->device_buffer;
             else {
-                if (outbuf && ((vk_buffer*)outbuf)->size != out->size_bytes) { vk_buffer_release(vk, (vk_buffer*)outbuf); outbuf = NULL; }
+                if (outbuf && ((vk_buffer*)outbuf)->size < out->size_bytes) { vk_buffer_release(vk, (vk_buffer*)outbuf); outbuf = NULL; }
                 if (!outbuf) { outbuf = vk_buffer_acquire(vk, out->size_bytes); out->device_buffer = outbuf; }
                 if (!outbuf) return LECNN_ERR_BACKEND;
             }
@@ -274,7 +275,22 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                                 nd->pad_h, nd->pad_w, nd->relu) == LECNN_OK) break;
                             /* UNSUPPORTED (no shaderFloat16 pipeline): fall through to CPU fallback */
                         }
+                        /* Direct FP16 conv (odd shapes, e.g. cout=3 tail conv) before CPU fallback. */
+                        if (nd->bias != UINT32_MAX) {
+                            vk_buffer* wbuf16 = upload_weight(vk, w);
+                            lecnn_tensor* bt = &graph->slots[nd->bias];
+                            vk_buffer* bbuf16 = upload_weight(vk, bt);
+                            if (wbuf16 && bbuf16 &&
+                                vk_dispatch_conv_f16_direct(vk, cinbuf, wbuf16, bbuf16, coutbuf,
+                                    (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                                    (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
+                                    nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->relu,
+                                    nd->groups ? nd->groups : 1) == LECNN_OK) break;
+                        }
                         /* Fallback: flush batch, CPU conv on dequantized temps, upload result. */
+                        if (getenv("LECNN_PROFILE")) fprintf(stderr, "[prof] FP16 conv CPU fallback node %u (w=%d in=%d eff=%d cout=%lld cin=%lld k=%lldx%lld)\n",
+                            i, (int)w->dtype, (int)in->dtype, (int)eff_in_dt,
+                            (long long)w->shape[0], (long long)in->shape[1], (long long)w->shape[2], (long long)w->shape[3]);
                         {
                             lecnn_tensor fin, fw, fo;
                             memset(&fin, 0, sizeof(fin)); memset(&fw, 0, sizeof(fw)); memset(&fo, 0, sizeof(fo));
@@ -444,6 +460,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     break;
                 }
             }
+            if (prof) { double dtn = now_ms() - node_t0; if (dtn > 20.0) fprintf(stderr, "[prof] node %u op=%d took %.1f ms\n", i, (int)nd->op, dtn); }
             if (need_out_convert && scratch_out) {
                 if (vk_dispatch_convert_f32_to_f16(vk, scratch_out, outbuf, (uint64_t)lecnn_tensor_numel(out)) != LECNN_OK) return LECNN_ERR_BACKEND;
             }

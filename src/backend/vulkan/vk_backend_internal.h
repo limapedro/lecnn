@@ -31,6 +31,11 @@ lecnn_status vk_dispatch_conv(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffe
 lecnn_status vk_dispatch_conv_tiled_f16(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias,
                                         vk_buffer* out, uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
                                         uint32_t cout, uint32_t kh, uint32_t kw, int32_t ph, int32_t pw, uint32_t relu);
+/* Direct FP16 conv (any shape): in/w FP16, bias/out FP32. */
+lecnn_status vk_dispatch_conv_f16_direct(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
+                                         uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
+                                         uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
+                                         int32_t ph, int32_t pw, uint32_t relu, uint32_t groups);
 /* INT4 weight-only conv: wpacked holds nibbles packed 8-per-uint32. */
 lecnn_status vk_dispatch_conv_int4(vk_ctx* ctx, vk_buffer* in, vk_buffer* wpacked,
                                    vk_buffer* scales, vk_buffer* bias, vk_buffer* out,
