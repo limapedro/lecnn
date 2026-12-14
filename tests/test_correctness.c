@@ -1076,6 +1076,36 @@ int main(void) {
         if (ic8) lecnn_graph_destroy(ic8);
         if (iv8) lecnn_graph_destroy(iv8);
     }
+    /* 26. FP32 SGEMM 128-row tile conv: CPU vs Vulkan */
+    {
+        lecnn_graph* sc = NULL; lecnn_graph* sv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 64, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 149; lecnn_tensor_fill_random(&g->slots[in], 0.3f, &sd);
+            g->input_slot = in;
+            uint32_t seed = 151, cur;
+            lecnn_graph_add_conv(g, in, 64, 128, 3, 1, 1, &seed, &cur);
+            g->output_slot = cur;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: SGEMM128 Vulkan unavailable\n"); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "SGEMM128 CPU runs" : "SGEMM128 Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) sc = g; else sv = g;
+        }
+        if (sc && sv) {
+            double d = maxdiff(&sc->slots[sc->output_slot], &sv->slots[sv->output_slot]);
+            printf("  SGEMM128 CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-4, "Vulkan SGEMM128 conv matches CPU (<1e-4)");
+        }
+        if (sc) lecnn_graph_destroy(sc);
+        if (sv) lecnn_graph_destroy(sv);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);

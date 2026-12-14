@@ -21,6 +21,7 @@
 #include "gemm_conv_f16_w32_comp_spv.h"
 #include "gemm_int4_conv_w32_comp_spv.h"
 #include "sgemm_conv_tiled64_comp_spv.h"
+#include "sgemm_conv_tiled128_comp_spv.h"
 #include "dequant_i32_comp_spv.h"
 #include "pixelshuffle_comp_spv.h"
 #include "relu_comp_spv.h"
@@ -53,7 +54,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_gradw, pipe_gradx, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradx, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
     int has_coop_matrix;
     int has_subgroup_size_control;
     int force_wave32_ok; /* driver allows requiredSubgroupSize=32 for compute */
@@ -513,12 +514,16 @@ lecnn_status vk_dispatch_conv(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer*
     uint32_t hout = (h + 2u * (uint32_t)ph - kh) / sh + 1;
     uint32_t wout = (wd + 2u * (uint32_t)pw - kw) / sw + 1;
     /* SGEMM implicit GEMM for eligible dense stride-1 shapes (n==1). */
-    if (grp == 1 && sh == 1 && sw == 1 && n == 1 && c->pipe_sgemm && bias &&
+    if (grp == 1 && sh == 1 && sw == 1 && n == 1 && bias &&
         cout % 64 == 0 && (hout * wout) % 64 == 0 && (cin * kh * kw) % 16 == 0) {
         typedef struct { conv_gemm_push_t g; uint32_t relu; } sgemm_push_t;
         sgemm_push_t sp = { { cout, hout * wout, cin * kh * kw, cin, h, wd, hout, wout, kh, kw, ph, pw }, relu };
-        return dispatch(c, c->pipe_sgemm, w, in, bias, out, NULL, &sp, sizeof(sp),
-                        (cout / 64), (hout * wout / 64), 1);
+        if (c->pipe_sgemm128 && cout % 128 == 0)
+            return dispatch(c, c->pipe_sgemm128, w, in, bias, out, NULL, &sp, sizeof(sp),
+                            (cout / 128), (hout * wout / 64), 1);
+        if (c->pipe_sgemm)
+            return dispatch(c, c->pipe_sgemm, w, in, bias, out, NULL, &sp, sizeof(sp),
+                            (cout / 64), (hout * wout / 64), 1);
     }
     /* Tiled shared-memory kernel for the common dense stride-1 case. */
     if (grp == 1 && sh == 1 && sw == 1 && kh <= 5 && kw <= 5 && cout % 4 == 0 && c->pipe_conv_tiled) {
@@ -939,6 +944,7 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     c->pipe_conv = make_pipeline(c, conv_comp_spv, sizeof(conv_comp_spv) / 4);
     c->pipe_conv_tiled = make_pipeline(c, conv_tiled_comp_spv, sizeof(conv_tiled_comp_spv) / 4);
     c->pipe_sgemm = make_pipeline(c, sgemm_conv_tiled64_comp_spv, sizeof(sgemm_conv_tiled64_comp_spv) / 4);
+    c->pipe_sgemm128 = make_pipeline(c, sgemm_conv_tiled128_comp_spv, sizeof(sgemm_conv_tiled128_comp_spv) / 4);
     if (has_fp16) c->pipe_conv_tiled_f16 = make_pipeline(c, conv_tiled_f16_comp_spv, sizeof(conv_tiled_f16_comp_spv) / 4);
     if (has_fp16) c->pipe_conv_f16_direct = make_pipeline(c, conv_f16_direct_comp_spv, sizeof(conv_f16_direct_comp_spv) / 4);
     c->pipe_conv_int4 = make_pipeline(c, conv_int4_comp_spv, sizeof(conv_int4_comp_spv) / 4);
@@ -999,6 +1005,7 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_conv) vkDestroyPipeline(c->device, c->pipe_conv, NULL);
     if (c->pipe_conv_tiled) vkDestroyPipeline(c->device, c->pipe_conv_tiled, NULL);
     if (c->pipe_sgemm) vkDestroyPipeline(c->device, c->pipe_sgemm, NULL);
+    if (c->pipe_sgemm128) vkDestroyPipeline(c->device, c->pipe_sgemm128, NULL);
     if (c->pipe_conv_tiled_f16) vkDestroyPipeline(c->device, c->pipe_conv_tiled_f16, NULL);
     if (c->pipe_conv_f16_direct) vkDestroyPipeline(c->device, c->pipe_conv_f16_direct, NULL);
     if (c->pipe_conv_int4) vkDestroyPipeline(c->device, c->pipe_conv_int4, NULL);

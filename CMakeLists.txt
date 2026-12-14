@@ -56,6 +56,7 @@ if(LECNN_WITH_VULKAN)
       "gemm/gemm_conv_f16_w32.comp:gemm_conv_f16_w32_comp_spv"
       "gemm/gemm_int4_conv_w32.comp:gemm_int4_conv_w32_comp_spv"
       "gemm/sgemm_conv_tiled64.comp:sgemm_conv_tiled64_comp_spv"
+      "gemm/sgemm_conv_tiled128.comp:sgemm_conv_tiled128_comp_spv"
       "elementwise/dequant_i32.comp:dequant_i32_comp_spv"
       "elementwise/convert_f32_to_f16.comp:convert_f32_to_f16_comp_spv"
       "elementwise/convert_f16_to_f32.comp:convert_f16_to_f32_comp_spv"
