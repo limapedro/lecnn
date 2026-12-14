@@ -51,23 +51,29 @@ compare GPU↔GPU. Run-to-run clock variance on this machine is noticeable
 
 | Workload (1×64×128×128 unless noted) | LeCNN GPU | PyTorch-ROCm GPU |
 |---|---|---|
-| Dense conv 3×3 FP32 (tiled direct) | 2.24 ms | 0.179 ms |
-| Dense conv 3×3 FP16 (tiled direct) | 1.26 ms | 0.112 ms |
-| Dense conv 3×3 FP16 (implicit GEMM) | **0.67 ms** | — |
+| Dense conv 3×3 FP32 (SGEMM implicit) | **0.85 ms** | 0.179 ms |
+| Dense conv 3×3 FP16 (implicit GEMM) | **0.67 ms** | 0.112 ms |
+| Dense conv 3×3 INT8×INT8 implicit GEMM | **0.47 ms** | — |
 | Dense conv 3×3 INT4×INT8 implicit GEMM | **0.61 ms** | — |
 | Depthwise conv 3×3 FP32 | 0.40 ms | 0.391 ms |
 | 1×1 conv FP32 / FP16 (coop) / INT4×INT8 (coop) | 0.78 / **0.22 / 0.14 ms** | — |
 | ESPCN 720p→2880p FP32 wall / FP16 GPU | 152 ms wall / 62 ms | FP32 14.5 ms / FP16 8.1 ms |
-| FP16 GEMM 2048³ (coop-matrix, tiled) | 4–7 TFLOPS | hipBLASLt ≈ 28–31 TFLOPS |
+| ESRGAN C32/b4 720p→2880p (FP32/FP16 wall) | 1394 / 1558 ms | FP32 3051 ms / FP16 755 ms |
+| FP16 GEMM 2048³ (coop-matrix, wave32-forced) | 7.4 TFLOPS | hipBLASLt ≈ 28–31 TFLOPS |
 
 History of the big wins: batched single-submission dispatch; persistent staging
 (HOST_CACHED readback — write-combined download cost 11 ms/4 MB and most of
 ESPCN's first 550 ms); shared-memory tiled conv + OC-blocking ×4;
-cooperative-matrix implicit GEMM for FP16/INT4 (RDNA3 WMMA via
-`VK_KHR_cooperative_matrix`; INT4 unpacks to INT8 in LDS — Vulkan exposes no
-INT4 coop type, see `docs/hardware/VULKAN.md`). Remaining gap vs PyTorch is
-kernel maturity (tile size, double buffering, vectorized loads), not API access.
-INT4 weights are 8× smaller than FP32 (verified vs dequantized reference).
+cooperative-matrix implicit GEMM for FP16/INT8/INT4; FP32 SGEMM implicit GEMM;
+wave32 subgroup forcing via `VK_EXT_subgroup_size_control` (the AMD Vulkan
+driver defaults to wave64; forcing 32 matches RDNA's native WMMA shape);
+direct accumulator-access fused epilogues (mapping probed empirically,
+`benchmarks/probe_accmap.c`). Remaining gap vs PyTorch/hipBLASLt is kernel
+maturity (tile sizes, LDS swizzling/pipelining), not API access. INT4 weights
+are 8× smaller than FP32 (verified vs dequantized reference); native INT4
+WMMA is not reachable through Vulkan on this driver — see the research
+report `docs/hardware/INT4_VULKAN.md` (incl. the SPV_INTEL_int4 falsification
+probe: module accepted, pipeline creation crashes AMDVLK).
 
 ## Usage
 
@@ -146,10 +152,10 @@ Key design points:
 | 1. Foundation | C11 project, Vulkan init, tensors, allocators, first compute shader | ✅ v0.1 |
 | 2. Inference engine | Graph, shape inference, model loader, CPU+vulkan executors, memory reuse | ✅ v0.1 (core subset) |
 | 3. CNN optimization | Direct/1×1/depthwise conv, fusion, autotuning; bigger operator set | 🚧 tiled direct + grouped + fused ReLU, OC-blocking, Mul/Clamp/Concat, EDSR-lite + ESRGAN builders |
-| 4. Advanced inference | Implicit GEMM, Winograd, packed layouts, FP16 paths, pipeline cache tuning | 🚧 implicit GEMM (FP16 + INT4×INT8) done; bigger tiles/double-buffering/vectorized loads + Winograd pending |
-| 5. Quantization | INT8 kernels, calibration/PTQ, INT4/FP8/FP4, mixed precision | 🚧 INT4×INT8 coop GEMM + FP16 paths done; calibration tooling, FP8/FP4, QAT pending |
-| 6. Model ecosystem | ONNX importer, Python bindings, converter tools | ⏳ (.lecnn native format done) |
-| 7. Training | Vulkan backward kernels, autograd graph, FP16+FP32-master training, QAT | 🚧 graph trainer + GPU FP16 conv backward + RaGAN alternating updates done; perceptual/SSIM losses, QAT pending |
+| 4. Advanced inference | Implicit GEMM, Winograd, packed layouts, FP16 paths, pipeline cache tuning | 🚧 implicit GEMM (FP32 SGEMM + FP16/INT8/INT4 coop, wave32-forced) done; Winograd + deeper pipelining pending |
+| 5. Quantization | INT8 kernels, calibration/PTQ, INT4/FP8/FP4, mixed precision | 🚧 INT8×INT8 and INT4×INT8 coop GEMMs + FP16 paths done (verified); calibration tooling, FP8/FP4, QAT pending; native INT4 WMMA not exposed by Vulkan (see INT4_VULKAN.md) |
+| 6. Model ecosystem | ONNX importer, Python bindings, converter tools | 🚧 ONNX importer (tools/lecnn_convert.py; ESPCN+ESRGAN round-trips verified vs torch) done; Python bindings pending |
+| 7. Training | Vulkan backward kernels, autograd graph, FP16+FP32-master training, QAT | 🚧 graph trainer + GPU FP16 conv backward + RaGAN alternating updates + train_espcn demo done; perceptual/SSIM losses, QAT pending |
 | 8. Extreme optimization | Per-arch kernels, auto precision selection, autotuning, multi-device | ⏳ (subgroup-size-adaptive dispatch done) |
 
 Benchmarks vs PyTorch-ROCm on identical hardware are in
