@@ -29,6 +29,9 @@ double lecnn_context_last_gpu_ms(const lecnn_context* ctx);
  * Intermediate memory is planned/reused inside; no per-node allocation
  * escapes except the returned output tensor data. */
 lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph);
+/* Forward pass that RETAINS all intermediate activations (host copies in
+ * slots) for a subsequent backward pass. Used by the trainer. */
+lecnn_status lecnn_graph_forward_save(lecnn_context* ctx, lecnn_graph* graph);
 
 #ifdef __cplusplus
 }

@@ -80,3 +80,233 @@ void lecnn_adamw_step(lecnn_adamw* o, float* p, const float* g) {
         p[i] -= o->lr * (mh / (sqrtf(vh) + o->eps) + o->wd * p[i]);
     }
 }
+
+/* ---------------- graph trainer ---------------- */
+struct lecnn_trainer {
+    lecnn_graph* graph;
+    uint32_t nslots;
+    lecnn_adamw** opts;    /* per weight/bias slot, NULL otherwise */
+    float** masters;       /* FP32 master weights per param slot */
+    float** pgrads;        /* FP32 param grads per param slot */
+    float** grads;         /* per-slot activation grads (lazy) */
+    int64_t* grad_n;       /* numel each grads[i] is sized for */
+};
+
+static float* slot_as_f32(lecnn_tensor* t, lecnn_tensor* tmp) {
+    if (t->dtype == LECNN_F32) return t->data;
+    memset(tmp, 0, sizeof(*tmp));
+    if (lecnn_tensor_create(tmp, LECNN_F32, t->dims, t->shape) != LECNN_OK) return NULL;
+    int64_t n = lecnn_tensor_numel(t);
+    if (t->dtype == LECNN_F16) {
+        const uint16_t* h = (const uint16_t*)t->data;
+        for (int64_t i = 0; i < n; i++) tmp->data[i] = lecnn_half_to_float(h[i]);
+    } else if (t->dtype == LECNN_I8) {
+        float sc = (t->scales && t->num_scales > 0) ? t->scales[0] : 1.0f;
+        const int8_t* q = (const int8_t*)t->data;
+        for (int64_t i = 0; i < n; i++) tmp->data[i] = (float)q[i] * sc;
+    } else { lecnn_tensor_release(tmp); return NULL; }
+    return tmp->data;
+}
+static float* ensure_grad(lecnn_trainer* tr, uint32_t slot) {
+    lecnn_tensor* t = &tr->graph->slots[slot];
+    int64_t n = lecnn_tensor_numel(t);
+    if (!tr->grads[slot] || tr->grad_n[slot] != n) {
+        free(tr->grads[slot]);
+        tr->grads[slot] = (float*)calloc((size_t)(n ? n : 1), sizeof(float));
+        tr->grad_n[slot] = n;
+        if (!tr->grads[slot]) return NULL;
+    }
+    return tr->grads[slot];
+}
+static int grad_add(lecnn_trainer* tr, uint32_t slot, const float* src, int64_t n) {
+    float* g = ensure_grad(tr, slot);
+    if (!g) return 0;
+    for (int64_t i = 0; i < n; i++) g[i] += src[i];
+    return 1;
+}
+
+lecnn_trainer* lecnn_trainer_create(lecnn_graph* graph, float lr, float weight_decay) {
+    if (!graph) return NULL;
+    lecnn_trainer* tr = (lecnn_trainer*)calloc(1, sizeof(*tr));
+    if (!tr) return NULL;
+    tr->graph = graph;
+    tr->nslots = graph->slot_count;
+    tr->opts = (lecnn_adamw**)calloc(tr->nslots, sizeof(void*));
+    tr->masters = (float**)calloc(tr->nslots, sizeof(void*));
+    tr->pgrads = (float**)calloc(tr->nslots, sizeof(void*));
+    tr->grads = (float**)calloc(tr->nslots, sizeof(void*));
+    tr->grad_n = (int64_t*)calloc(tr->nslots, sizeof(int64_t));
+    if (!tr->opts || !tr->masters || !tr->pgrads || !tr->grads || !tr->grad_n) { lecnn_trainer_destroy(tr); return NULL; }
+    for (uint32_t s = 0; s < tr->nslots; s++) {
+        lecnn_tensor* t = &graph->slots[s];
+        if (!(t->flags & LECNN_TENSOR_WEIGHT)) continue;
+        if (t->dtype == LECNN_I4 || t->dtype == LECNN_I8) { lecnn_trainer_destroy(tr); return NULL; }
+        int64_t n = lecnn_tensor_numel(t);
+        tr->masters[s] = (float*)malloc((size_t)(n ? n : 1) * sizeof(float));
+        tr->pgrads[s] = (float*)calloc((size_t)(n ? n : 1), sizeof(float));
+        tr->opts[s] = lecnn_adamw_create(n, lr, 0.9f, 0.999f, 1e-8f, weight_decay);
+        if (!tr->masters[s] || !tr->pgrads[s] || !tr->opts[s]) { lecnn_trainer_destroy(tr); return NULL; }
+        if (t->dtype == LECNN_F16) {
+            const uint16_t* h = (const uint16_t*)t->data;
+            for (int64_t i = 0; i < n; i++) tr->masters[s][i] = lecnn_half_to_float(h[i]);
+        } else if (t->data) memcpy(tr->masters[s], t->data, (size_t)n * sizeof(float));
+    }
+    return tr;
+}
+void lecnn_trainer_destroy(lecnn_trainer* tr) {
+    if (!tr) return;
+    if (tr->opts) for (uint32_t s = 0; s < tr->nslots; s++) lecnn_adamw_destroy(tr->opts[s]);
+    if (tr->masters) for (uint32_t s = 0; s < tr->nslots; s++) free(tr->masters[s]);
+    if (tr->pgrads) for (uint32_t s = 0; s < tr->nslots; s++) free(tr->pgrads[s]);
+    if (tr->grads) for (uint32_t s = 0; s < tr->nslots; s++) free(tr->grads[s]);
+    free(tr->opts); free(tr->masters); free(tr->pgrads); free(tr->grads); free(tr->grad_n);
+    free(tr);
+}
+
+float lecnn_trainer_step(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tensor* target) {
+    if (!tr || !ctx || !target || !target->data) return -1.0f;
+    lecnn_graph* g = tr->graph;
+    /* pack masters -> compute slots */
+    for (uint32_t s = 0; s < tr->nslots; s++) {
+        if (!tr->masters[s]) continue;
+        lecnn_tensor* t = &g->slots[s];
+        int64_t n = lecnn_tensor_numel(t);
+        if (t->dtype == LECNN_F16) {
+            uint16_t* h = (uint16_t*)t->data;
+            for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(tr->masters[s][i]);
+        } else if (t->data) memcpy(t->data, tr->masters[s], (size_t)n * sizeof(float));
+    }
+    /* zero activation grads */
+    for (uint32_t s = 0; s < tr->nslots; s++)
+        if (tr->grads[s]) memset(tr->grads[s], 0, (size_t)tr->grad_n[s] * sizeof(float));
+    if (lecnn_graph_forward_save(ctx, g) != LECNN_OK) return -1.0f;
+
+    lecnn_tensor* out_t = &g->slots[g->output_slot];
+    lecnn_tensor tmp_out; memset(&tmp_out, 0, sizeof(tmp_out));
+    float* out_f32 = slot_as_f32(out_t, &tmp_out);
+    if (!out_f32) return -1.0f;
+    int64_t on = lecnn_tensor_numel(out_t);
+    if (on != lecnn_tensor_numel(target)) { lecnn_tensor_release(&tmp_out); return -1.0f; }
+    float* gout = ensure_grad(tr, g->output_slot);
+    if (!gout) { lecnn_tensor_release(&tmp_out); return -1.0f; }
+    float loss = lecnn_l1_loss_grad(out_f32, target->data, on, gout);
+
+    /* reverse traversal */
+    for (uint32_t ni = g->node_count; ni-- > 0;) {
+        lecnn_node* nd = &g->nodes[ni];
+        float* go = tr->grads[nd->output];
+        if (!go) continue; /* unused output (dead node) */
+        lecnn_tensor* in_t = &g->slots[nd->inputs[0]];
+        lecnn_tensor tin, tw, tout_act;
+        memset(&tin, 0, sizeof(tin)); memset(&tw, 0, sizeof(tw)); memset(&tout_act, 0, sizeof(tout_act));
+        float* in_f32 = slot_as_f32(in_t, &tin);
+        float* out_act = slot_as_f32(&g->slots[nd->output], &tout_act);
+        if (!in_f32 || !out_act) { lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act); lecnn_tensor_release(&tmp_out); return -1.0f; }
+        int64_t gon = lecnn_tensor_numel(&g->slots[nd->output]);
+        switch (nd->op) {
+            case LECNN_OP_CONV2D: {
+                /* fused relu mask from post-activation (monotonic) */
+                float* gconv = go;
+                float* masked = NULL;
+                if (nd->relu) {
+                    masked = (float*)malloc((size_t)gon * sizeof(float));
+                    for (int64_t i = 0; i < gon; i++) masked[i] = out_act[i] > 0.0f ? go[i] : 0.0f;
+                    gconv = masked;
+                }
+                lecnn_tensor* w_t = &g->slots[nd->weight];
+                float* w_f32 = slot_as_f32(w_t, &tw);
+                if (!w_f32) { free(masked); lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act); lecnn_tensor_release(&tmp_out); return -1.0f; }
+                lecnn_tensor in_wrap = *in_t, w_wrap = *w_t, go_wrap = g->slots[nd->output];
+                if (in_t->dtype != LECNN_F32) { in_wrap.data = in_f32; in_wrap.dtype = LECNN_F32; lecnn_tensor_recompute_strides(&in_wrap); }
+                if (w_t->dtype != LECNN_F32) { w_wrap.data = w_f32; w_wrap.dtype = LECNN_F32; lecnn_tensor_recompute_strides(&w_wrap); }
+                go_wrap.data = gconv; go_wrap.dtype = LECNN_F32;
+                lecnn_tensor gin_t, gw_t, gb_t;
+                memset(&gin_t, 0, sizeof(gin_t)); memset(&gw_t, 0, sizeof(gw_t)); memset(&gb_t, 0, sizeof(gb_t));
+                lecnn_tensor* bt = (nd->bias != UINT32_MAX) ? &g->slots[nd->bias] : NULL;
+                lecnn_status st = lecnn_backward_conv2d(&in_wrap, &w_wrap, &go_wrap, &gin_t, &gw_t, bt ? &gb_t : NULL,
+                                                        nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups ? nd->groups : 1);
+                int ok = (st == LECNN_OK);
+                if (ok) ok = grad_add(tr, nd->inputs[0], gin_t.data, lecnn_tensor_numel(&gin_t));
+                if (ok && tr->pgrads[nd->weight]) {
+                    int64_t wn = lecnn_tensor_numel(&gw_t);
+                    for (int64_t i = 0; i < wn; i++) tr->pgrads[nd->weight][i] += gw_t.data[i];
+                }
+                if (ok && bt && tr->pgrads[nd->bias]) {
+                    int64_t bn = lecnn_tensor_numel(&gb_t);
+                    for (int64_t i = 0; i < bn; i++) tr->pgrads[nd->bias][i] += gb_t.data[i];
+                }
+                lecnn_tensor_release(&gin_t); lecnn_tensor_release(&gw_t); lecnn_tensor_release(&gb_t);
+                free(masked);
+                if (!ok) { lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act); lecnn_tensor_release(&tmp_out); return -1.0f; }
+                break;
+            }
+            case LECNN_OP_RELU: case LECNN_OP_LEAKY_RELU: {
+                float alpha = nd->op == LECNN_OP_LEAKY_RELU ? nd->alpha : 0.0f;
+                float* tmp = (float*)malloc((size_t)gon * sizeof(float));
+                lecnn_backward_relu(in_f32, go, tmp, gon, alpha);
+                grad_add(tr, nd->inputs[0], tmp, gon);
+                free(tmp);
+                break;
+            }
+            case LECNN_OP_CLAMP: {
+                float* tmp = (float*)malloc((size_t)gon * sizeof(float));
+                for (int64_t i = 0; i < gon; i++) tmp[i] = (in_f32[i] >= nd->alpha && in_f32[i] <= nd->beta) ? go[i] : 0.0f;
+                grad_add(tr, nd->inputs[0], tmp, gon);
+                free(tmp);
+                break;
+            }
+            case LECNN_OP_PIXELSHUFFLE: {
+                lecnn_tensor* ot = &g->slots[nd->output];
+                int64_t in_n = lecnn_tensor_numel(in_t);
+                float* tmp = (float*)calloc((size_t)in_n, sizeof(float));
+                lecnn_backward_pixelshuffle(go, ot->shape[0], ot->shape[1], ot->shape[2], ot->shape[3], nd->upscale, tmp);
+                grad_add(tr, nd->inputs[0], tmp, in_n);
+                free(tmp);
+                break;
+            }
+            case LECNN_OP_ADD: {
+                grad_add(tr, nd->inputs[0], go, gon);
+                grad_add(tr, nd->inputs[1], go, gon);
+                break;
+            }
+            case LECNN_OP_MUL: {
+                lecnn_tensor tb; memset(&tb, 0, sizeof(tb));
+                float* b_f32 = slot_as_f32(&g->slots[nd->inputs[1]], &tb);
+                if (!b_f32) { lecnn_tensor_release(&tb); lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act); lecnn_tensor_release(&tmp_out); return -1.0f; }
+                float* ta = (float*)malloc((size_t)gon * sizeof(float));
+                float* tbb = (float*)malloc((size_t)gon * sizeof(float));
+                for (int64_t i = 0; i < gon; i++) { ta[i] = go[i] * b_f32[i]; tbb[i] = go[i] * in_f32[i]; }
+                grad_add(tr, nd->inputs[0], ta, gon);
+                grad_add(tr, nd->inputs[1], tbb, gon);
+                free(ta); free(tbb);
+                lecnn_tensor_release(&tb);
+                break;
+            }
+            case LECNN_OP_CONCAT: {
+                lecnn_tensor* at = in_t;
+                lecnn_tensor* bt2 = &g->slots[nd->inputs[1]];
+                int64_t plane_a = at->shape[1] * at->shape[2] * at->shape[3];
+                int64_t plane_b = bt2->shape[1] * bt2->shape[2] * bt2->shape[3];
+                float* ga = ensure_grad(tr, nd->inputs[0]);
+                float* gb2 = ensure_grad(tr, nd->inputs[1]);
+                if (ga && gb2) {
+                    for (int64_t n = 0; n < at->shape[0]; n++) {
+                        for (int64_t i = 0; i < plane_a; i++) ga[n * plane_a + i] += go[n * (plane_a + plane_b) + i];
+                        for (int64_t i = 0; i < plane_b; i++) gb2[n * plane_b + i] += go[n * (plane_a + plane_b) + plane_a + i];
+                    }
+                }
+                break;
+            }
+        }
+        lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act);
+    }
+    lecnn_tensor_release(&tmp_out);
+    /* optimizer step on masters, zero param grads */
+    for (uint32_t s = 0; s < tr->nslots; s++) {
+        if (!tr->masters[s]) continue;
+        int64_t n = lecnn_tensor_numel(&g->slots[s]);
+        lecnn_adamw_step(tr->opts[s], tr->masters[s], tr->pgrads[s]);
+        memset(tr->pgrads[s], 0, (size_t)n * sizeof(float));
+    }
+    return loss;
+}

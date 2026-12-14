@@ -18,6 +18,7 @@ double vk_last_gpu_ms(vk_ctx* ctx);
 lecnn_status vk_batch_begin(vk_ctx* ctx);
 lecnn_status vk_batch_end(vk_ctx* ctx);
 lecnn_status vk_copy_device(vk_ctx* ctx, vk_buffer* dst, const vk_buffer* src, size_t bytes);
+lecnn_status vk_copy_region(vk_ctx* ctx, vk_buffer* dst, size_t dst_off, const vk_buffer* src, size_t src_off, size_t bytes);
 lecnn_status vk_upload(vk_ctx* ctx, vk_buffer* dst, const void* host, size_t bytes);
 lecnn_status vk_download(vk_ctx* ctx, const vk_buffer* src, void* host, size_t bytes);
 lecnn_status vk_dispatch_conv(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias,

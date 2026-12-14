@@ -16,6 +16,8 @@ lecnn_status lecnn_cpu_pixelshuffle(const lecnn_tensor* in, lecnn_tensor* out, u
 lecnn_status lecnn_cpu_add(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out);
 lecnn_status lecnn_cpu_mul(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out);
 lecnn_status lecnn_cpu_clamp(const lecnn_tensor* in, lecnn_tensor* out, float lo, float hi);
+/* Concatenate along channel axis (axis=1, NCHW, requires matching N,H,W). */
+lecnn_status lecnn_cpu_concat(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out);
 #ifdef __cplusplus
 }
 #endif

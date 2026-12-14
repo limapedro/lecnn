@@ -225,9 +225,12 @@ lecnn_status vk_upload(vk_ctx* c, vk_buffer* dst, const void* host, size_t bytes
     return submit_wait(c, cmd);
 }
 lecnn_status vk_copy_device(vk_ctx* c, vk_buffer* dst, const vk_buffer* src, size_t bytes) {
+    return vk_copy_region(c, dst, 0, src, 0, bytes);
+}
+lecnn_status vk_copy_region(vk_ctx* c, vk_buffer* dst, size_t dst_off, const vk_buffer* src, size_t src_off, size_t bytes) {
     VkCommandBuffer cmd = record_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
     if (c->batching) batch_barrier(cmd); /* compute -> transfer visibility */
-    VkBufferCopy region = { 0, 0, bytes };
+    VkBufferCopy region = { src_off, dst_off, bytes };
     vkCmdCopyBuffer(cmd, src->buffer, dst->buffer, 1, &region);
     return finish_cmd(c, cmd);
 }

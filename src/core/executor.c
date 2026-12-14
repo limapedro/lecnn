@@ -76,6 +76,13 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
             if (memcmp(in->shape, b->shape, (size_t)in->dims * sizeof(int64_t))) return LECNN_ERR_INVALID_ARGUMENT;
             return device_only ? lecnn_tensor_resize_nodata(out, in->dims, in->shape) : lecnn_tensor_resize(out, in->dims, in->shape);
         }
+        case LECNN_OP_CONCAT: {
+            const lecnn_tensor* b = &g->slots[nd->inputs[1]];
+            if (nd->axis != 1 || in->dims != 4 || b->dims != 4 || in->shape[0] != b->shape[0] ||
+                in->shape[2] != b->shape[2] || in->shape[3] != b->shape[3]) return LECNN_ERR_INVALID_ARGUMENT;
+            int64_t s[4] = { in->shape[0], in->shape[1] + b->shape[1], in->shape[2], in->shape[3] };
+            return device_only ? lecnn_tensor_resize_nodata(out, 4, s) : lecnn_tensor_resize(out, 4, s);
+        }
     }
     return LECNN_ERR_UNSUPPORTED;
 }
@@ -115,7 +122,10 @@ static uint32_t last_use(const lecnn_graph* g, uint32_t slot) {
     return last;
 }
 
-lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
+static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, int save_acts);
+lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) { return graph_execute_impl(ctx, graph, 0); }
+lecnn_status lecnn_graph_forward_save(lecnn_context* ctx, lecnn_graph* graph) { return graph_execute_impl(ctx, graph, 1); }
+static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, int save_acts) {
     if (!ctx || !graph || graph->input_slot >= graph->slot_count) return LECNN_ERR_INVALID_ARGUMENT;
     double t0 = now_ms();
     lecnn_tensor* input = &graph->slots[graph->input_slot];
@@ -149,7 +159,7 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
             lecnn_tensor* in = &graph->slots[nd->inputs[0]];
             lecnn_tensor* out = &graph->slots[nd->output];
             /* free host data of transient to save CPU RAM during GPU path */
-            if (nd->op != LECNN_OP_RELU && nd->op != LECNN_OP_LEAKY_RELU && nd->op != LECNN_OP_CLAMP) {
+            if (!save_acts && nd->op != LECNN_OP_RELU && nd->op != LECNN_OP_LEAKY_RELU && nd->op != LECNN_OP_CLAMP) {
                 free(out->data); out->data = NULL;
                 int64_t on = lecnn_tensor_numel(out);
                 out->size_bytes = (out->dtype == LECNN_I4 || out->dtype == LECNN_FP4)
@@ -437,6 +447,21 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
                     break;
                 }
+                case LECNN_OP_CONCAT: {
+                    lecnn_tensor* bt = &graph->slots[nd->inputs[1]];
+                    vk_buffer* bbufc = (vk_buffer*)bt->device_buffer;
+                    if (!bbufc || in->dtype != bt->dtype) return LECNN_ERR_BACKEND;
+                    size_t esz = lecnn_dtype_size(in->dtype);
+                    int64_t H = in->shape[2], W = in->shape[3];
+                    int64_t Ca = in->shape[1], Cb = bt->shape[1], Co = Ca + Cb;
+                    for (int64_t n = 0; n < in->shape[0]; n++) {
+                        if (vk_copy_region(vk, outbuf, (size_t)(n * Co * H * W) * esz, inbuf2, (size_t)(n * Ca * H * W) * esz,
+                                           (size_t)(Ca * H * W) * esz) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        if (vk_copy_region(vk, outbuf, (size_t)(n * Co * H * W + Ca * H * W) * esz, bbufc,
+                                           (size_t)(n * Cb * H * W) * esz, (size_t)(Cb * H * W) * esz) != LECNN_OK) return LECNN_ERR_BACKEND;
+                    }
+                    break;
+                }
             }
             if (need_out_convert && scratch_out) {
                 if (vk_dispatch_convert_f32_to_f16(vk, scratch_out, outbuf, (uint64_t)lecnn_tensor_numel(out)) != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -448,7 +473,7 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
                 uint32_t s = nd->inputs[k];
                 if (s == graph->output_slot) continue;
                 if (graph->slots[s].flags & LECNN_TENSOR_WEIGHT) continue;
-                if (last_use(graph, s) == i && s != nd->output) {
+                if (!save_acts && last_use(graph, s) == i && s != nd->output) {
                     if (graph->slots[s].device_buffer) vk_buffer_release(vk, (vk_buffer*)graph->slots[s].device_buffer);
                     graph->slots[s].device_buffer = NULL;
                     if (s != graph->input_slot) { free(graph->slots[s].data); graph->slots[s].data = NULL; }
@@ -461,6 +486,15 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
         ctx->last_gpu_ms = vk_last_gpu_ms(vk);
         if (prof) fprintf(stderr, "[prof] batch_end(submit+wait) %.3f ms gpu=%.3f\n", now_ms() - tp, ctx->last_gpu_ms);
         tp = now_ms();
+        if (save_acts) { /* bring every intermediate activation back to host for backward */
+            for (uint32_t si = 0; si < graph->slot_count; si++) {
+                lecnn_tensor* sl = &graph->slots[si];
+                if (sl->flags & LECNN_TENSOR_WEIGHT) continue;
+                if (!sl->device_buffer || sl->dims == 0) continue;
+                if (!sl->data) sl->data = (float*)calloc(1, sl->size_bytes ? sl->size_bytes : 4);
+                if (!sl->data || vk_download(vk, (vk_buffer*)sl->device_buffer, sl->data, sl->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
+            }
+        }
         lecnn_tensor* out = &graph->slots[graph->output_slot];
         if (!out->data) out->data = (float*)calloc(1, out->size_bytes ? out->size_bytes : 4);
         if (!out->data || vk_download(vk, (vk_buffer*)out->device_buffer, out->data, out->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -526,12 +560,13 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
             case LECNN_OP_PIXELSHUFFLE: st = lecnn_cpu_pixelshuffle(in, out, nd->upscale); break;
             case LECNN_OP_ADD: st = lecnn_cpu_add(in, &graph->slots[nd->inputs[1]], out); break;
             case LECNN_OP_MUL: st = lecnn_cpu_mul(in, &graph->slots[nd->inputs[1]], out); break;
+            case LECNN_OP_CONCAT: st = lecnn_cpu_concat(in, &graph->slots[nd->inputs[1]], out); break;
         }
         if (st != LECNN_OK) { ctx->last_execute_ms = now_ms() - t0; return st; }
         for (uint32_t k = 0; k < nd->input_count; k++) {
             uint32_t s = nd->inputs[k];
             if (s == graph->output_slot || (graph->slots[s].flags & LECNN_TENSOR_WEIGHT)) continue;
-            if (last_use(graph, s) == i && s != nd->output && s != graph->input_slot) {
+            if (!save_acts && last_use(graph, s) == i && s != nd->output && s != graph->input_slot) {
                 free(graph->slots[s].data); graph->slots[s].data = NULL;
             }
         }

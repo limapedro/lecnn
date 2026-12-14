@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 /* Native .lecnn binary format: header, slots (+weight data), nodes.
- * See docs/FORMAT.md. Format version 2, F32 weights, NCHW. */
+ * See docs/FORMAT.md. Format version 4, F32/F16/INT4 weights, NCHW. */
 lecnn_status lecnn_model_save(const lecnn_graph* graph, const char* path);
 lecnn_status lecnn_model_load(lecnn_graph** out, const char* path);
 
@@ -22,6 +22,9 @@ lecnn_status lecnn_model_build_espcn(lecnn_graph** out, uint32_t scale,
 lecnn_status lecnn_graph_add_conv(lecnn_graph* g, uint32_t in, uint32_t cin, uint32_t cout,
                                   uint32_t k, uint32_t groups, uint32_t relu,
                                   uint32_t* seed, uint32_t* out_slot);
+
+/* Append channel-axis (axis=1) concatenation of two activations. */
+lecnn_status lecnn_graph_add_concat(lecnn_graph* g, uint32_t a, uint32_t b, uint32_t* out_slot);
 
 /* Append an EDSR-style residual block:
  *   y = input + Conv3x3(ReLU(Conv3x3(input)))   (channels preserved)

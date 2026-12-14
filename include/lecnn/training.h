@@ -1,5 +1,7 @@
 #pragma once
 #include "lecnn/tensor.h"
+#include "lecnn/graph.h"
+#include "lecnn/backend.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +34,20 @@ lecnn_adamw* lecnn_adamw_create(int64_t num_params, float lr, float beta1, float
 void lecnn_adamw_destroy(lecnn_adamw* opt);
 /* In-place AdamW step on params with grads. timestep starts at 1. */
 void lecnn_adamw_step(lecnn_adamw* opt, float* params, const float* grads);
+
+/* Graph-level trainer (mixed precision by design):
+ * - master weights are FP32 (one AdamW per weight/bias slot);
+ * - each step packs master -> compute slots (F32 copy, or FP16 pack when the
+ *   slot dtype is F16 — the FP16-default training path), runs forward_save,
+ * - backpropagates in FP32 through the saved activations (F32 activation
+ *   slots required; F16 inputs are dequantized on the fly),
+ * - AdamW-steps the masters. Returns the L1 loss, or -1 on error.
+ * The graph input slot must already hold this step's input; `target` is the
+ * desired output-slot values (F32, same shape as the graph output). */
+typedef struct lecnn_trainer lecnn_trainer;
+lecnn_trainer* lecnn_trainer_create(lecnn_graph* graph, float lr, float weight_decay);
+void lecnn_trainer_destroy(lecnn_trainer* tr);
+float lecnn_trainer_step(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tensor* target);
 #ifdef __cplusplus
 }
 #endif

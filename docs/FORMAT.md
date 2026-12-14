@@ -1,11 +1,11 @@
-# `.lecnn` model format — version 3
+# `.lecnn` model format — version 4
 
 Little-endian binary layout written by `lecnn_model_save` / read by `lecnn_model_load`.
 
 ```
 Header
   char[4]  magic "LECN"
-  u32      version = 3 (v3 adds per-slot scales; v1/v2 files are rejected)
+  u32      version = 4 (v4 adds `axis` to lecnn_node; older files are rejected)
   u32      slot_count
   u32      node_count
   u32      input_slot

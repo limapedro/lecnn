@@ -692,6 +692,72 @@ int main(void) {
         if (fc) lecnn_graph_destroy(fc);
         if (fv) lecnn_graph_destroy(fv);
     }
+    /* 17. Concat (channel) of two branches: CPU vs Vulkan */
+    {
+        lecnn_graph* cc = NULL; lecnn_graph* cv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 8, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 83; lecnn_tensor_fill_random(&g->slots[in], 0.3f, &sd);
+            g->input_slot = in;
+            uint32_t seed = 89, ca, cb, cat;
+            lecnn_graph_add_conv(g, in, 8, 16, 3, 1, 1, &seed, &ca);
+            lecnn_graph_add_conv(g, in, 8, 8, 3, 1, 0, &seed, &cb);
+            lecnn_graph_add_concat(g, ca, cb, &cat);
+            g->output_slot = cat;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: concat Vulkan unavailable\n"); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "concat CPU runs" : "concat Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) cc = g; else cv = g;
+        }
+        if (cc && cv) {
+            lecnn_tensor* co = &cc->slots[cc->output_slot];
+            CHECK(co->shape[1] == 24 && co->shape[2] == 16, "concat output shape 1x24x16x16");
+            double d = maxdiff(co, &cv->slots[cv->output_slot]);
+            printf("  concat CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-4, "Vulkan concat matches CPU (<1e-4)");
+        }
+        if (cc) lecnn_graph_destroy(cc);
+        if (cv) lecnn_graph_destroy(cv);
+    }
+    /* 18. Training loop: tiny ESPCN learns x2 nearest upscaling (loss must drop) */
+    {
+        lecnn_graph* g = NULL;
+        lecnn_model_build_espcn(&g, 2, 16, 8, 42);
+        lecnn_tensor* in = &g->slots[g->input_slot];
+        int64_t ish[4] = {1, 3, 8, 8};
+        lecnn_tensor_resize(in, 4, ish);
+        uint32_t sd = 97; lecnn_tensor_fill_random(in, 0.5f, &sd);
+        /* target: nearest-neighbour x2 of input */
+        lecnn_tensor tgt; memset(&tgt, 0, sizeof(tgt));
+        lecnn_tensor_create(&tgt, LECNN_F32, 4, (int64_t[]){1, 3, 16, 16});
+        for (int64_t c = 0; c < 3; c++)
+            for (int64_t y = 0; y < 16; y++)
+                for (int64_t x = 0; x < 16; x++)
+                    tgt.data[((c * 16) + y) * 16 + x] = in->data[((c * 8) + y / 2) * 8 + x / 2];
+        lecnn_trainer* tr = lecnn_trainer_create(g, 0.01f, 0.0f);
+        CHECK(tr != NULL, "trainer created");
+        lecnn_context* ctx = NULL;
+        lecnn_context_create(&ctx, LECNN_BACKEND_CPU);
+        float first = -1, last = -1;
+        for (int step = 0; step < 300; step++) {
+            float loss = lecnn_trainer_step(tr, ctx, &tgt);
+            if (step == 0) first = loss;
+            last = loss;
+        }
+        printf("  training loss: first=%.5f last=%.5f\n", first, last);
+        CHECK(first > 0 && last > 0 && last < 0.6f * first, "ESPCN training loss decreases >40% in 300 steps");
+        lecnn_context_destroy(ctx);
+        lecnn_trainer_destroy(tr);
+        lecnn_tensor_release(&tgt);
+        lecnn_graph_destroy(g);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);
