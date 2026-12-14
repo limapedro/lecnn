@@ -1,0 +1,32 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+/* Probe: C1 = I * B_rowid (B1[k][n]=k), C2 = I * B_colid (B2[k][n]=n).
+ * Writes acc element values indexed by (lane, component) so the host can
+ * recover the (row, col) of every accumulator component:
+ *   out[(lane*8+i)*2+0] = C1 component i of this lane  (= row)
+ *   out[(lane*8+i)*2+1] = C2 component i of this lane  (= col) */
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer ABuf { int8_t a_data[]; };
+layout(set = 0, binding = 1) readonly buffer B1 { int8_t b1_data[]; };
+layout(set = 0, binding = 2) readonly buffer B2 { int8_t b2_data[]; };
+layout(set = 0, binding = 3) buffer Out { int out_data[]; };
+
+void main() {
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Af;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Bf;
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+    for (int i = 0; i < acc.length(); i++) acc[i] = 0;
+    coopMatLoad(Af, a_data, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(Bf, b1_data, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    acc = coopMatMulAdd(Af, Bf, acc);
+    uint lane = gl_LocalInvocationID.x;
+    for (int i = 0; i < acc.length(); i++)
+        out_data[(lane * 8u + uint(i)) * 2u + 0u] = acc[i];
+    for (int i = 0; i < acc.length(); i++) acc[i] = 0;
+    coopMatLoad(Bf, b2_data, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    acc = coopMatMulAdd(Af, Bf, acc);
+    for (int i = 0; i < acc.length(); i++)
+        out_data[(lane * 8u + uint(i)) * 2u + 1u] = acc[i];
+}
