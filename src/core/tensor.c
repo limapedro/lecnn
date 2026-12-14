@@ -63,6 +63,7 @@ void lecnn_tensor_fill(lecnn_tensor* t, float v) {
     int64_t n = lecnn_tensor_numel(t);
     for (int64_t i = 0; i < n; i++) t->data[i] = v;
 }
+void lecnn_tensor_mark_dirty(lecnn_tensor* t) { if (t) t->version++; }
 uint16_t lecnn_float_to_half(float f) {
     uint32_t x; memcpy(&x, &f, 4);
     uint32_t sign = (x >> 16) & 0x8000u;

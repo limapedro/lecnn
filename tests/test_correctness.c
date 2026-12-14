@@ -758,6 +758,71 @@ int main(void) {
         lecnn_tensor_release(&tgt);
         lecnn_graph_destroy(g);
     }
+    /* 19. Mixed-precision training: FP16 compute weights (Vulkan fwd) + FP32 master */
+    {
+        lecnn_graph* g = lecnn_graph_create();
+        uint32_t in = lecnn_graph_add_slot(g);
+        int64_t ish[4] = {1, 3, 16, 16};
+        lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+        uint32_t sd = 101; lecnn_tensor_fill_random(&g->slots[in], 0.5f, &sd);
+        g->input_slot = in;
+        uint32_t cur = in, seed = 103;
+        const struct { uint32_t cin, cout, k, relu; } ls[2] = { {3, 16, 3, 1}, {16, 12, 3, 0} };
+        for (int li = 0; li < 2; li++) {
+            int64_t ws[4] = { (int64_t)ls[li].cout, (int64_t)ls[li].cin, (int64_t)ls[li].k, (int64_t)ls[li].k };
+            uint32_t wi = lecnn_graph_add_weight(g, LECNN_F16, 4, ws);
+            lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+            lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+            lecnn_tensor_fill_random(&wf, 0.08f, &seed);
+            uint16_t* h = (uint16_t*)g->slots[wi].data;
+            int64_t n = lecnn_tensor_numel(&wf);
+            for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(wf.data[i]);
+            lecnn_tensor_release(&wf);
+            int64_t bs[4] = { (int64_t)ls[li].cout, 1, 1, 1 };
+            uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = cur;
+            nd.weight = wi; nd.bias = bi; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 1; nd.groups = 1; nd.relu = ls[li].relu;
+            lecnn_graph_add_node(g, &nd);
+            cur = o;
+        }
+        {
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_PIXELSHUFFLE; nd.input_count = 1; nd.inputs[0] = cur;
+            nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.upscale = 2;
+            lecnn_graph_add_node(g, &nd);
+            cur = o;
+        }
+        g->output_slot = cur;
+        lecnn_tensor tgt; memset(&tgt, 0, sizeof(tgt));
+        lecnn_tensor_create(&tgt, LECNN_F32, 4, (int64_t[]){1, 3, 32, 32});
+        for (int64_t c = 0; c < 3; c++)
+            for (int64_t y = 0; y < 32; y++)
+                for (int64_t x = 0; x < 32; x++)
+                    tgt.data[((c * 32) + y) * 32 + x] = g->slots[in].data[((c * 16) + y / 2) * 16 + x / 2];
+        lecnn_trainer* tr = lecnn_trainer_create(g, 0.01f, 0.0f);
+        CHECK(tr != NULL, "mixed-precision trainer created");
+        lecnn_context* ctx = NULL;
+        lecnn_status cst = lecnn_context_create(&ctx, LECNN_BACKEND_VULKAN);
+        if (cst == LECNN_OK && tr) {
+            float first = -1, last = -1;
+            for (int step = 0; step < 200; step++) {
+                float loss = lecnn_trainer_step(tr, ctx, &tgt);
+                if (loss < 0) { last = -1; break; }
+                if (step == 0) first = loss;
+                last = loss;
+            }
+            printf("  mixed-precision (FP16 fwd) loss: first=%.5f last=%.5f\n", first, last);
+            CHECK(first > 0 && last > 0 && last < 0.6f * first, "FP16-compute training loss decreases >40%");
+        } else printf("SKIP: mixed-precision training Vulkan unavailable\n");
+        if (ctx) lecnn_context_destroy(ctx);
+        lecnn_trainer_destroy(tr);
+        lecnn_tensor_release(&tgt);
+        lecnn_graph_destroy(g);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);

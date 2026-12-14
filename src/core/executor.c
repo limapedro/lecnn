@@ -86,6 +86,23 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
     }
     return LECNN_ERR_UNSUPPORTED;
 }
+#ifdef LECNN_WITH_VULKAN
+/* Upload-if-stale helper for weight/bias slots: reuses the cached device
+ * buffer when the tensor version is unchanged, re-uploads after mark_dirty. */
+static vk_buffer* upload_weight(vk_ctx* vk, lecnn_tensor* t) {
+    vk_buffer* b = (vk_buffer*)t->device_buffer;
+    if (b && t->device_version == t->version && b->size == t->size_bytes) return b;
+    if (!b || b->size != t->size_bytes) {
+        if (b) vk_buffer_release(vk, b);
+        b = vk_buffer_acquire(vk, t->size_bytes);
+        t->device_buffer = b;
+    }
+    if (!b || vk_upload(vk, b, t->data, t->size_bytes) != LECNN_OK) return NULL;
+    t->device_version = t->version;
+    return b;
+}
+#endif
+
 /* Convert any F32/F16 tensor to a fresh F32 temp (zero-init dst first). */
 static lecnn_status tensor_to_f32(const lecnn_tensor* src, lecnn_tensor* dst) {
     lecnn_status st = lecnn_tensor_create(dst, LECNN_F32, src->dims, src->shape);
@@ -209,19 +226,11 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             in->shape[0] == 1 &&
                             (M % 16 == 0) && (HW % 16 == 0) && (K % 16 == 0);
                         if (eligible && nd->bias != UINT32_MAX) {
-                            vk_buffer* wbuf16 = (vk_buffer*)w->device_buffer;
-                            if (!wbuf16) {
-                                wbuf16 = vk_buffer_acquire(vk, w->size_bytes);
-                                if (!wbuf16 || vk_upload(vk, wbuf16, w->data, w->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-                                w->device_buffer = wbuf16;
-                            }
+                            vk_buffer* wbuf16 = upload_weight(vk, w);
+                            if (!wbuf16) return LECNN_ERR_BACKEND;
                             lecnn_tensor* bt = &graph->slots[nd->bias];
-                            vk_buffer* bbuf16 = (vk_buffer*)bt->device_buffer;
-                            if (!bbuf16) {
-                                bbuf16 = vk_buffer_acquire(vk, bt->size_bytes);
-                                if (!bbuf16 || vk_upload(vk, bbuf16, bt->data, bt->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-                                bt->device_buffer = bbuf16;
-                            }
+                            vk_buffer* bbuf16 = upload_weight(vk, bt);
+                            if (!bbuf16) return LECNN_ERR_BACKEND;
                             if (vk_dispatch_gemm_coop_f16(vk, wbuf16, cinbuf, coutbuf, M, HW, K) != LECNN_OK) return LECNN_ERR_BACKEND;
                             if (vk_dispatch_bias_add(vk, coutbuf, bbuf16, (uint64_t)lecnn_tensor_numel(out), HW) != LECNN_OK) return LECNN_ERR_BACKEND;
                             if (nd->relu && vk_dispatch_relu(vk, coutbuf, (uint64_t)lecnn_tensor_numel(out), 0.0f) != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -231,19 +240,11 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         /* Implicit-GEMM FP16 conv (any k, stride 1; bias via epilogue kernel). */
                         if (nd->bias != UINT32_MAX && (nd->groups <= 1) && nd->stride_h == 1 && nd->stride_w == 1 &&
                             in->shape[0] == 1) {
-                            vk_buffer* wbuf16 = (vk_buffer*)w->device_buffer;
-                            if (!wbuf16) {
-                                wbuf16 = vk_buffer_acquire(vk, w->size_bytes);
-                                if (!wbuf16 || vk_upload(vk, wbuf16, w->data, w->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-                                w->device_buffer = wbuf16;
-                            }
+                            vk_buffer* wbuf16 = upload_weight(vk, w);
+                            if (!wbuf16) return LECNN_ERR_BACKEND;
                             lecnn_tensor* bt = &graph->slots[nd->bias];
-                            vk_buffer* bbuf16 = (vk_buffer*)bt->device_buffer;
-                            if (!bbuf16) {
-                                bbuf16 = vk_buffer_acquire(vk, bt->size_bytes);
-                                if (!bbuf16 || vk_upload(vk, bbuf16, bt->data, bt->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-                                bt->device_buffer = bbuf16;
-                            }
+                            vk_buffer* bbuf16 = upload_weight(vk, bt);
+                            if (!bbuf16) return LECNN_ERR_BACKEND;
                             lecnn_status gs = vk_dispatch_conv_gemm_f16(vk, cinbuf, wbuf16, coutbuf,
                                 (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
                                 (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
@@ -262,19 +263,11 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         /* Tiled FP16 direct conv (dense stride-1, any k<=5, bias fused in-shader). */
                         if (nd->bias != UINT32_MAX && (nd->groups <= 1) && nd->stride_h == 1 && nd->stride_w == 1 &&
                             w->shape[2] <= 5 && w->shape[3] <= 5 && (w->shape[0] % 4 == 0)) {
-                            vk_buffer* wbuf16 = (vk_buffer*)w->device_buffer;
-                            if (!wbuf16) {
-                                wbuf16 = vk_buffer_acquire(vk, w->size_bytes);
-                                if (!wbuf16 || vk_upload(vk, wbuf16, w->data, w->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-                                w->device_buffer = wbuf16;
-                            }
+                            vk_buffer* wbuf16 = upload_weight(vk, w);
+                            if (!wbuf16) return LECNN_ERR_BACKEND;
                             lecnn_tensor* bt = &graph->slots[nd->bias];
-                            vk_buffer* bbuf16 = (vk_buffer*)bt->device_buffer;
-                            if (!bbuf16) {
-                                bbuf16 = vk_buffer_acquire(vk, bt->size_bytes);
-                                if (!bbuf16 || vk_upload(vk, bbuf16, bt->data, bt->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-                                bt->device_buffer = bbuf16;
-                            }
+                            vk_buffer* bbuf16 = upload_weight(vk, bt);
+                            if (!bbuf16) return LECNN_ERR_BACKEND;
                             if (vk_dispatch_conv_tiled_f16(vk, cinbuf, wbuf16, bbuf16, coutbuf,
                                 (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
                                 (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
@@ -301,12 +294,8 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     if (w->dtype == LECNN_I4) { /* INT4 weight-only conv (dense) */
                         if (!w->scales || w->num_scales < (uint32_t)w->shape[0] || nd->bias == UINT32_MAX) return LECNN_ERR_INVALID_ARGUMENT;
                         lecnn_tensor* bt = &graph->slots[nd->bias];
-                        vk_buffer* bbuf4 = (vk_buffer*)bt->device_buffer;
-                        if (!bbuf4) {
-                            bbuf4 = vk_buffer_acquire(vk, bt->size_bytes);
-                            if (!bbuf4 || vk_upload(vk, bbuf4, bt->data, bt->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-                            bt->device_buffer = bbuf4;
-                        }
+                        vk_buffer* bbuf4 = upload_weight(vk, bt);
+                        if (!bbuf4) return LECNN_ERR_BACKEND;
                         vk_buffer* wpbuf = (vk_buffer*)w->device_buffer;
                         if (!wpbuf) {
                             int64_t wn = lecnn_tensor_numel(w);
@@ -391,21 +380,13 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->relu) != LECNN_OK) return LECNN_ERR_BACKEND;
                         break;
                     }
-                    vk_buffer* wbuf = (vk_buffer*)w->device_buffer;
-                    if (!wbuf) {
-                        wbuf = vk_buffer_acquire(vk, w->size_bytes);
-                        if (!wbuf || vk_upload(vk, wbuf, w->data, w->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-                        w->device_buffer = wbuf;
-                    }
+                    vk_buffer* wbuf = upload_weight(vk, w);
+                    if (!wbuf) return LECNN_ERR_BACKEND;
                     vk_buffer* bbuf = NULL;
                     if (nd->bias != UINT32_MAX) {
                         lecnn_tensor* bt = &graph->slots[nd->bias];
-                        bbuf = (vk_buffer*)bt->device_buffer;
-                        if (!bbuf) {
-                            bbuf = vk_buffer_acquire(vk, bt->size_bytes);
-                            if (!bbuf || vk_upload(vk, bbuf, bt->data, bt->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-                            bt->device_buffer = bbuf;
-                        }
+                        bbuf = upload_weight(vk, bt);
+                        if (!bbuf) return LECNN_ERR_BACKEND;
                     } else { static vk_buffer* zero_buf = NULL; (void)zero_buf; /* bias required by shader; graphs always provide one */ return LECNN_ERR_INVALID_ARGUMENT; }
                     if (vk_dispatch_conv(vk, cinbuf, wbuf, bbuf, coutbuf,
                         (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],

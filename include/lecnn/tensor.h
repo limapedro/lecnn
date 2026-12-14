@@ -55,6 +55,8 @@ typedef struct lecnn_tensor {
     uint32_t num_scales;
     void*    device_buffer;          /* backend-owned (Vulkan), do not touch */
     void*    device_buffer2;         /* backend-owned auxiliary (e.g. scales) */
+    uint32_t version;                /* bump via lecnn_tensor_mark_dirty after host edits */
+    uint32_t device_version;         /* backend-owned: version currently on device */
 } lecnn_tensor;
 
 static inline size_t lecnn_dtype_size(lecnn_dtype dt) {
@@ -84,6 +86,10 @@ lecnn_status lecnn_tensor_resize(lecnn_tensor* t, int32_t dims, const int64_t* s
 lecnn_status lecnn_tensor_resize_nodata(lecnn_tensor* t, int32_t dims, const int64_t* shape);
 void lecnn_tensor_fill(lecnn_tensor* t, float value);            /* F32 only in v0.1 */
 void lecnn_tensor_fill_random(lecnn_tensor* t, float scale, uint32_t* seed); /* deterministic, F32 */
+
+/* After modifying host data of a tensor already uploaded to a device,
+ * call this so executors re-upload it on next use (e.g. trainer packing). */
+void lecnn_tensor_mark_dirty(lecnn_tensor* t);
 
 /* FP16 <-> FP32 bit conversions (round-to-nearest-even). */
 uint16_t lecnn_float_to_half(float f);

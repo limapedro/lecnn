@@ -175,6 +175,7 @@ float lecnn_trainer_step(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tens
             uint16_t* h = (uint16_t*)t->data;
             for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(tr->masters[s][i]);
         } else if (t->data) memcpy(t->data, tr->masters[s], (size_t)n * sizeof(float));
+        lecnn_tensor_mark_dirty(t); /* force device re-upload on next forward */
     }
     /* zero activation grads */
     for (uint32_t s = 0; s < tr->nslots; s++)
