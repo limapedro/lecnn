@@ -29,6 +29,9 @@ typedef enum lecnn_op {
     LECNN_OP_LINEAR = 20,         /* weight [out,in] (2D slot), bias [out]; input [B,in] */
     LECNN_OP_TRANSPOSE = 21,      /* upscale packs perm: p0 | p1<<2 | p2<<4 | p3<<6 (4D only) */
     LECNN_OP_HARDSWISH = 22,
+    LECNN_OP_SUB = 23,
+    LECNN_OP_DIV = 24,
+    LECNN_OP_ERF = 25,
 } lecnn_op;
 
 typedef struct lecnn_node {

@@ -10,8 +10,13 @@ float f(uint mode, float x) {
     if (mode == 2u) return 0.5 * x * (1.0 + tanh(0.79788456 * (x + 0.044715 * x * x * x)));
     if (mode == 3u) return x * tanh(log(1.0 + exp(x)));
     if (mode == 4u) return tanh(x);
-    float h = x < -3.0 ? 0.0 : (x > 3.0 ? 1.0 : x * (1.0 / 6.0) + 0.5); /* hardswish */
-    return x * h;
+    if (mode == 5u) { float h = x < -3.0 ? 0.0 : (x > 3.0 ? 1.0 : x * (1.0 / 6.0) + 0.5); return x * h; } /* hardswish */
+    /* mode 6: erf via Abramowitz-Stegun 7.1.26 (|eps| <= 1.5e-7); CPU oracle uses erff() */
+    float ax = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * ax);
+    float poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    float e = 1.0 - exp(-ax * ax) * poly;
+    return x < 0.0 ? -e : e;
 }
 void main() {
     uint i = gl_GlobalInvocationID.x;

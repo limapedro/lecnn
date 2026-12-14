@@ -86,6 +86,24 @@ lecnn_status lecnn_cpu_mul(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_t
     for (int64_t i = 0; i < n; i++) out->data[i] = a->data[i] * b->data[i];
     return LECNN_OK;
 }
+lecnn_status lecnn_cpu_sub(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out) {
+    if (!a || !b || !out || !a->data || !b->data) return LECNN_ERR_INVALID_ARGUMENT;
+    if (a->dims != b->dims || memcmp(a->shape, b->shape, (size_t)a->dims * sizeof(int64_t))) return LECNN_ERR_INVALID_ARGUMENT;
+    lecnn_status st = lecnn_tensor_resize(out, a->dims, a->shape);
+    if (st != LECNN_OK) return st;
+    int64_t n = lecnn_tensor_numel(a);
+    for (int64_t i = 0; i < n; i++) out->data[i] = a->data[i] - b->data[i];
+    return LECNN_OK;
+}
+lecnn_status lecnn_cpu_div(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out) {
+    if (!a || !b || !out || !a->data || !b->data) return LECNN_ERR_INVALID_ARGUMENT;
+    if (a->dims != b->dims || memcmp(a->shape, b->shape, (size_t)a->dims * sizeof(int64_t))) return LECNN_ERR_INVALID_ARGUMENT;
+    lecnn_status st = lecnn_tensor_resize(out, a->dims, a->shape);
+    if (st != LECNN_OK) return st;
+    int64_t n = lecnn_tensor_numel(a);
+    for (int64_t i = 0; i < n; i++) out->data[i] = a->data[i] / b->data[i];
+    return LECNN_OK;
+}
 lecnn_status lecnn_cpu_concat(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out) {
     if (!a || !b || !out || !a->data || !b->data || a->dims != 4 || b->dims != 4) return LECNN_ERR_INVALID_ARGUMENT;
     if (a->shape[0] != b->shape[0] || a->shape[2] != b->shape[2] || a->shape[3] != b->shape[3]) return LECNN_ERR_INVALID_ARGUMENT;
@@ -118,6 +136,7 @@ static float act_eval(int mode, float x) {
         case 4: return tanhf(x);                                                           /* tanh */
         case 5: { float h = x < -3.0f ? 0.0f : (x > 3.0f ? 1.0f : x / 6.0f + 0.5f);            /* hardswish */
                   return x * h; }
+        case 6: return erff(x); /* exact on CPU; GPU uses A&S 7.1.26 approximation */
     }
     return x;
 }

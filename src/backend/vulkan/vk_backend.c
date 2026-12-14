@@ -36,6 +36,8 @@
 #include "resize_comp_spv.h"
 #include "transpose_comp_spv.h"
 #include "linear_comp_spv.h"
+#include "sub_comp_spv.h"
+#include "div_comp_spv.h"
 #include "convert_f32_to_f16_comp_spv.h"
 #include "convert_f16_to_f32_comp_spv.h"
 #include "gradw_gemm_f16_tiled64_comp_spv.h"
@@ -63,7 +65,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradw_w32, pipe_gradx, pipe_gradx_w32, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias, pipe_act, pipe_pool, pipe_softmax, pipe_caffine, pipe_resize, pipe_transpose, pipe_linear;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradw_w32, pipe_gradx, pipe_gradx_w32, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias, pipe_act, pipe_pool, pipe_softmax, pipe_caffine, pipe_resize, pipe_transpose, pipe_linear, pipe_sub, pipe_div;
     int has_coop_matrix;
     int has_subgroup_size_control;
     int force_wave32_ok; /* driver allows requiredSubgroupSize=32 for compute */
@@ -938,6 +940,16 @@ typedef struct { uint32_t count; uint32_t hw; uint32_t cin; } caffine_push_t;
 typedef struct { uint32_t cin, hin, win, hout, wout, mode; } resize_push_t;
 typedef struct { uint32_t count; uint32_t i0, i1, i2, i3; uint32_t p0, p1, p2, p3; } transpose_push_t;
 typedef struct { uint32_t bsz, m, k; int32_t has_bias; } linear_push_t;
+lecnn_status vk_dispatch_sub(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count) {
+    if (!c->pipe_sub) return LECNN_ERR_UNSUPPORTED;
+    add_push_t p = { (uint32_t)count };
+    return dispatch(c, c->pipe_sub, a, b, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+}
+lecnn_status vk_dispatch_div(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count) {
+    if (!c->pipe_div) return LECNN_ERR_UNSUPPORTED;
+    add_push_t p = { (uint32_t)count };
+    return dispatch(c, c->pipe_div, a, b, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+}
 lecnn_status vk_dispatch_act(vk_ctx* c, vk_buffer* in, vk_buffer* out, uint64_t count, uint32_t mode) {
     if (!c->pipe_act) return LECNN_ERR_UNSUPPORTED;
     act_push_t p = { (uint32_t)count, mode };
@@ -1176,6 +1188,8 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     c->pipe_resize = make_pipeline(c, resize_comp_spv, sizeof(resize_comp_spv) / 4);
     c->pipe_transpose = make_pipeline(c, transpose_comp_spv, sizeof(transpose_comp_spv) / 4);
     c->pipe_linear = make_pipeline(c, linear_comp_spv, sizeof(linear_comp_spv) / 4);
+    c->pipe_sub = make_pipeline(c, sub_comp_spv, sizeof(sub_comp_spv) / 4);
+    c->pipe_div = make_pipeline(c, div_comp_spv, sizeof(div_comp_spv) / 4);
     if (has_coop) c->pipe_gemm_int4 = make_pipeline(c, gemm_int4_coop_tiled64_comp_spv, sizeof(gemm_int4_coop_tiled64_comp_spv) / 4);
     if (has_coop && has_fp16) c->pipe_conv_gemm_f16 = make_pipeline(c, gemm_conv_f16_tiled64_comp_spv, sizeof(gemm_conv_f16_tiled64_comp_spv) / 4);
     if (has_coop && has_fp16 && c->force_wave32_ok) c->pipe_conv_gemm_f16_w32 = make_pipeline_ss(c, gemm_conv_f16_w32_comp_spv, sizeof(gemm_conv_f16_w32_comp_spv) / 4, 32);
@@ -1246,6 +1260,8 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_resize) vkDestroyPipeline(c->device, c->pipe_resize, NULL);
     if (c->pipe_transpose) vkDestroyPipeline(c->device, c->pipe_transpose, NULL);
     if (c->pipe_linear) vkDestroyPipeline(c->device, c->pipe_linear, NULL);
+    if (c->pipe_sub) vkDestroyPipeline(c->device, c->pipe_sub, NULL);
+    if (c->pipe_div) vkDestroyPipeline(c->device, c->pipe_div, NULL);
     if (c->pipe_gemm_int4) vkDestroyPipeline(c->device, c->pipe_gemm_int4, NULL);
     if (c->pipe_conv_gemm_f16) vkDestroyPipeline(c->device, c->pipe_conv_gemm_f16, NULL);
     if (c->pipe_conv_gemm_f16_w32) vkDestroyPipeline(c->device, c->pipe_conv_gemm_f16_w32, NULL);

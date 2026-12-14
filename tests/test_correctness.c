@@ -1130,6 +1130,13 @@ int main(void) {
             /* sigmoid */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_SIGMOID; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
             /* tanh */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_TANH; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
             /* hardswish */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_HARDSWISH; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* erf */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_ERF; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* sub/div by a constant tensor slot of matching shape [1,8,5,5] */
+            uint32_t cst = lecnn_graph_add_slot(g);
+            lecnn_tensor_create(&g->slots[cst], LECNN_F32, 4, (int64_t[]){1, 8, 5, 5});
+            for (int k = 0; k < 200; k++) g->slots[cst].data[k] = 0.25f + 0.01f * (k % 7);
+            o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_SUB; nd.input_count = 2; nd.inputs[0] = cur; nd.inputs[1] = cst; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_DIV; nd.input_count = 2; nd.inputs[0] = cur; nd.inputs[1] = cst; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
             /* channel_affine: scale/shift weight slots */
             uint32_t ws = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){8,1,1,1});
             uint32_t wb = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){8,1,1,1});
@@ -1177,6 +1184,56 @@ int main(void) {
         }
         if (zc) lecnn_graph_destroy(zc);
         if (zv) lecnn_graph_destroy(zv);
+    }
+    /* 27b. Isolation: ERF / SUB / DIV single-op graphs */
+    {
+        static const lecnn_op iso_ops[3] = { LECNN_OP_ERF, LECNN_OP_SUB, LECNN_OP_DIV };
+        static const char* iso_names[3] = { "ERF", "SUB", "DIV" };
+        for (int oi = 0; oi < 3; oi++) {
+            lecnn_graph *ic = NULL, *iv = NULL;
+            for (int pass = 0; pass < 2; pass++) {
+                lecnn_graph* g = lecnn_graph_create();
+                uint32_t in = lecnn_graph_add_slot(g);
+                int64_t ish[4] = {1, 4, 8, 8};
+                lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+                uint32_t sd = 401 + oi; lecnn_tensor_fill_random(&g->slots[in], 1.5f, &sd);
+                g->input_slot = in;
+                uint32_t cur = in;
+                if (iso_ops[oi] != LECNN_OP_ERF) {
+                    uint32_t cst = lecnn_graph_add_slot(g);
+                    lecnn_tensor_create(&g->slots[cst], LECNN_F32, 4, ish);
+                    for (int k = 0; k < 256; k++) g->slots[cst].data[k] = 0.5f + 0.01f * (k % 5);
+                    uint32_t o = lecnn_graph_add_slot(g);
+                    lecnn_node nd; memset(&nd, 0, sizeof(nd));
+                    nd.op = iso_ops[oi]; nd.input_count = 2; nd.inputs[0] = in; nd.inputs[1] = cst;
+                    nd.weight = nd.bias = UINT32_MAX; nd.output = o;
+                    lecnn_graph_add_node(g, &nd); cur = o;
+                } else {
+                    uint32_t o = lecnn_graph_add_slot(g);
+                    lecnn_node nd; memset(&nd, 0, sizeof(nd));
+                    nd.op = LECNN_OP_ERF; nd.input_count = 1; nd.inputs[0] = in;
+                    nd.weight = nd.bias = UINT32_MAX; nd.output = o;
+                    lecnn_graph_add_node(g, &nd); cur = o;
+                }
+                g->output_slot = cur;
+                lecnn_context* ctx = NULL;
+                lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+                lecnn_status st = lecnn_context_create(&ctx, be);
+                if (pass == 1 && st != LECNN_OK) { lecnn_graph_destroy(g); break; }
+                st = lecnn_graph_execute(ctx, g);
+                if (st != LECNN_OK) printf("  %s pass %d status %d\n", iso_names[oi], pass, (int)st);
+                lecnn_context_destroy(ctx);
+                if (pass == 0) ic = g; else iv = g;
+            }
+            if (ic && iv) {
+                double d = maxdiff(&ic->slots[ic->output_slot], &iv->slots[iv->output_slot]);
+                printf("  %s isolation CPU-vs-Vulkan max diff = %g\n", iso_names[oi], d);
+                char msg[64]; snprintf(msg, sizeof(msg), "Vulkan %s matches CPU", iso_names[oi]);
+                CHECK(d < 1e-4, msg);
+            }
+            if (ic) lecnn_graph_destroy(ic);
+            if (iv) lecnn_graph_destroy(iv);
+        }
     }
     /* 28. GlobalAvgPool + format-v5 save/load round-trip of a zoo graph */
     {

@@ -78,7 +78,9 @@ if(LECNN_WITH_VULKAN)
       "elementwise/channel_affine.comp:channel_affine_comp_spv"
       "elementwise/resize.comp:resize_comp_spv"
       "elementwise/transpose.comp:transpose_comp_spv"
-      "elementwise/linear.comp:linear_comp_spv")
+      "elementwise/linear.comp:linear_comp_spv"
+      "elementwise/sub.comp:sub_comp_spv"
+      "elementwise/div.comp:div_comp_spv")
     set(GEN_HEADERS "")
     foreach(sd IN LISTS SHADER_DEFS)
       string(REPLACE ":" ";" parts "${sd}")

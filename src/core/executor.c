@@ -71,7 +71,7 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
             int64_t s[4] = { in->shape[0], in->shape[1] / (r * r), in->shape[2] * r, in->shape[3] * r };
             return device_only ? lecnn_tensor_resize_nodata(out, 4, s) : lecnn_tensor_resize(out, 4, s);
         }
-        case LECNN_OP_ADD: case LECNN_OP_MUL: {
+        case LECNN_OP_ADD: case LECNN_OP_MUL: case LECNN_OP_SUB: case LECNN_OP_DIV: {
             const lecnn_tensor* b = &g->slots[nd->inputs[1]];
             if (memcmp(in->shape, b->shape, (size_t)in->dims * sizeof(int64_t))) return LECNN_ERR_INVALID_ARGUMENT;
             return device_only ? lecnn_tensor_resize_nodata(out, in->dims, in->shape) : lecnn_tensor_resize(out, in->dims, in->shape);
@@ -96,7 +96,7 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
             return device_only ? lecnn_tensor_resize_nodata(out, 4, s) : lecnn_tensor_resize(out, 4, s);
         }
         case LECNN_OP_SIGMOID: case LECNN_OP_SILU: case LECNN_OP_GELU: case LECNN_OP_MISH:
-        case LECNN_OP_TANH: case LECNN_OP_HARDSWISH: case LECNN_OP_SOFTMAX_CH: case LECNN_OP_CHANNEL_AFFINE:
+        case LECNN_OP_TANH: case LECNN_OP_HARDSWISH: case LECNN_OP_ERF: case LECNN_OP_SOFTMAX_CH: case LECNN_OP_CHANNEL_AFFINE:
             return device_only ? lecnn_tensor_resize_nodata(out, in->dims, in->shape) : lecnn_tensor_resize(out, in->dims, in->shape);
         case LECNN_OP_RESIZE: {
             if (in->dims != 4 || !nd->kernel_h || !nd->kernel_w) return LECNN_ERR_INVALID_ARGUMENT;
@@ -483,7 +483,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         (uint32_t)in->shape[2], (uint32_t)in->shape[3], r, (uint32_t)out->shape[1]) != LECNN_OK) return LECNN_ERR_BACKEND;
                     break;
                 }
-                case LECNN_OP_ADD: case LECNN_OP_MUL: {
+                case LECNN_OP_ADD: case LECNN_OP_MUL: case LECNN_OP_SUB: case LECNN_OP_DIV: {
                     lecnn_tensor* bt = &graph->slots[nd->inputs[1]];
                     vk_buffer* bbuf = (vk_buffer*)bt->device_buffer;
                     if (!bbuf) {
@@ -492,9 +492,32 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         if (!bbuf || vk_upload(vk, bbuf, bt->data, bt->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
                         bt->device_buffer = bbuf;
                     }
-                    lecnn_status ds = nd->op == LECNN_OP_ADD
-                        ? vk_dispatch_add(vk, inbuf2, bbuf, outbuf, (uint64_t)lecnn_tensor_numel(out))
-                        : vk_dispatch_mul(vk, inbuf2, bbuf, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    /* F16 activations: kernels are FP32; conv-style scratch converts */
+                    vk_buffer* scr_in = NULL; vk_buffer* scr_b = NULL; vk_buffer* scr_out = NULL;
+                    vk_buffer* abuf = inbuf2; vk_buffer* dstb = outbuf;
+                    if (in->dtype == LECNN_F16) {
+                        scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
+                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        abuf = scr_in;
+                    }
+                    if (bt->dtype == LECNN_F16) {
+                        scr_b = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(bt) * 4);
+                        if (!scr_b || vk_dispatch_convert_f16_to_f32(vk, bbuf, scr_b, (uint64_t)lecnn_tensor_numel(bt)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        bbuf = scr_b;
+                    }
+                    if (out->dtype == LECNN_F16) {
+                        scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
+                        if (!scr_out) return LECNN_ERR_BACKEND;
+                        dstb = scr_out;
+                    }
+                    lecnn_status ds = nd->op == LECNN_OP_ADD ? vk_dispatch_add(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out))
+                        : nd->op == LECNN_OP_MUL ? vk_dispatch_mul(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out))
+                        : nd->op == LECNN_OP_SUB ? vk_dispatch_sub(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out))
+                        : vk_dispatch_div(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (scr_in) vk_buffer_release(vk, scr_in);
+                    if (scr_b) vk_buffer_release(vk, scr_b);
+                    if (scr_out) vk_buffer_release(vk, scr_out);
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
                     break;
                 }
@@ -514,9 +537,9 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     break;
                 }
                 case LECNN_OP_SIGMOID: case LECNN_OP_SILU: case LECNN_OP_GELU: case LECNN_OP_MISH:
-                case LECNN_OP_TANH: case LECNN_OP_HARDSWISH: {
+                case LECNN_OP_TANH: case LECNN_OP_HARDSWISH: case LECNN_OP_ERF: {
                     static const uint32_t mode_of[16] = {0,0,0,0,0,0,0,0,0,0,0,0,1,2,3,4};
-                    uint32_t mode = nd->op == LECNN_OP_HARDSWISH ? 5 : mode_of[nd->op];
+                    uint32_t mode = nd->op == LECNN_OP_HARDSWISH ? 5 : (nd->op == LECNN_OP_ERF ? 6 : mode_of[nd->op]);
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
                     if (in->dtype == LECNN_F16) {
@@ -801,6 +824,9 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
             case LECNN_OP_PIXELSHUFFLE: st = lecnn_cpu_pixelshuffle(in, out, nd->upscale); break;
             case LECNN_OP_ADD: st = lecnn_cpu_add(in, &graph->slots[nd->inputs[1]], out); break;
             case LECNN_OP_MUL: st = lecnn_cpu_mul(in, &graph->slots[nd->inputs[1]], out); break;
+            case LECNN_OP_SUB: st = lecnn_cpu_sub(in, &graph->slots[nd->inputs[1]], out); break;
+            case LECNN_OP_DIV: st = lecnn_cpu_div(in, &graph->slots[nd->inputs[1]], out); break;
+            case LECNN_OP_ERF: st = lecnn_cpu_act(in, out, 6); break;
             case LECNN_OP_CONCAT: st = lecnn_cpu_concat(in, &graph->slots[nd->inputs[1]], out); break;
             case LECNN_OP_SIGMOID: st = lecnn_cpu_act(in, out, 0); break;
             case LECNN_OP_SILU: st = lecnn_cpu_act(in, out, 1); break;
