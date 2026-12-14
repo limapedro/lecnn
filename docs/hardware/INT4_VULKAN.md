@@ -54,6 +54,24 @@ the SPIR-V language level, but **false today at the Vulkan device-capability
 level on AMD drivers**. This is a standards/driver plumbing gap, not a
 silicon gap. §8 gives the runtime probes that would detect the gap closing.
 
+### Falsification test — DONE 2026-12-14 (`benchmarks/int4_kernel.spvasm`, `benchmarks/spirv_int4_probe.c`)
+
+Hand-assembled SPIR-V (spirv-as, target vulkan1.3) declaring
+`Int4TypeINTEL` + `Int4CooperativeMatrixINTEL`, loading A/B fragments from
+uint8 storage buffers, `OpCooperativeMatrixMulAddKHR` over width-4 signed
+ints, storing int32. `spirv-val` passes it for Vulkan 1.3. On AMDVLK
+(RX 7600, Adrenalin):
+
+- `vkCreateShaderModule` → **VK_SUCCESS** (frontend accepts the capabilities
+  and types — the surprising half).
+- `vkCreateComputePipelines` → **process crash** (`0xC0000409`, driver abort
+  during pipeline compilation; no VkResult returned).
+
+Verdict: the SPIR-V door is open in AMD's frontend but the AMDVLK backend
+compiler cannot lower INT4 cooperative matrix today — **not usable** for
+execution, and attempting it crashes the host process. Re-test only on
+major driver updates (watch for a `VK_COMPONENT_TYPE_*_4*` in SDK headers).
+
 ### One experiment worth doing (cheap falsification test)
 
 Hand-assembling a SPIR-V module that declares `OpExtension "SPV_INTEL_int4"`,

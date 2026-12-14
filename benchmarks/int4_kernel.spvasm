@@ -1,0 +1,77 @@
+; INT4 coopmat GEMM tile kernel (16x16x16), hand-assembled SPIR-V.
+; Buffers: 0 = A packed int4 (uint8 array, 2 nibbles/byte in memory layout),
+;          1 = B packed int4, 3 = C int32 output.
+; The coopmat loads use the int4 component type directly (SPV_INTEL_int4).
+OpCapability Shader
+OpCapability CooperativeMatrixKHR
+OpCapability VulkanMemoryModel
+OpCapability Int8
+OpCapability Int4TypeINTEL
+OpCapability Int4CooperativeMatrixINTEL
+OpExtension "SPV_INTEL_int4"
+OpExtension "SPV_KHR_cooperative_matrix"
+OpMemoryModel Logical Vulkan
+OpEntryPoint GLCompute %main "main" %varA %varB %varC
+OpExecutionMode %main LocalSize 32 1 1
+OpDecorate %bufA Block
+OpDecorate %bufB Block
+OpDecorate %bufC Block
+OpMemberDecorate %bufA 0 Offset 0
+OpMemberDecorate %bufB 0 Offset 0
+OpMemberDecorate %bufC 0 Offset 0
+OpDecorate %arr_u8 ArrayStride 1
+OpDecorate %arr_i32 ArrayStride 4
+OpDecorate %varA DescriptorSet 0
+OpDecorate %varA Binding 0
+OpDecorate %varB DescriptorSet 0
+OpDecorate %varB Binding 1
+OpDecorate %varC DescriptorSet 0
+OpDecorate %varC Binding 3
+
+%void = OpTypeVoid
+%bool = OpTypeBool
+%u8 = OpTypeInt 8 0
+%i4s = OpTypeInt 4 1
+%int = OpTypeInt 32 1
+%uint = OpTypeInt 32 0
+%uint_0 = OpConstant %uint 0
+%uint_1 = OpConstant %uint 1
+%uint_2 = OpConstant %uint 2
+%uint_3 = OpConstant %uint 3
+%uint_16 = OpConstant %uint 16
+%uint_256 = OpConstant %uint 256
+%acc_t = OpTypeCooperativeMatrixKHR %i4s %uint_3 %uint_16 %uint_16 %uint_2
+%use_a = OpTypeCooperativeMatrixKHR %i4s %uint_3 %uint_16 %uint_16 %uint_0
+%use_b = OpTypeCooperativeMatrixKHR %i4s %uint_3 %uint_16 %uint_16 %uint_1
+%fn = OpTypeFunction %void
+%zero_i4 = OpConstant %i4s 0
+%c0 = OpConstantComposite %acc_t %zero_i4
+
+%arr_u8 = OpTypeArray %u8 %uint_256
+%arr_i32 = OpTypeArray %int %uint_256
+%bufA = OpTypeStruct %arr_u8
+%bufB = OpTypeStruct %arr_u8
+%bufC = OpTypeStruct %arr_i32
+%ptrA = OpTypePointer StorageBuffer %bufA
+%ptrB = OpTypePointer StorageBuffer %bufB
+%ptrC = OpTypePointer StorageBuffer %bufC
+%ptr_u8 = OpTypePointer StorageBuffer %u8
+%ptr_i32 = OpTypePointer StorageBuffer %int
+
+%varA = OpVariable %ptrA StorageBuffer
+%varB = OpVariable %ptrB StorageBuffer
+%varC = OpVariable %ptrC StorageBuffer
+
+
+%main = OpFunction %void None %fn
+%entry = OpLabel
+; A frag: load from buffer A element 0, stride 16 (row-major 16x16, packed bytes: row = 8 bytes... stride in elements of component type)
+%a_ptr = OpAccessChain %ptr_u8 %varA %uint_0 %uint_0
+%a_frag = OpCooperativeMatrixLoadKHR %use_a %a_ptr %uint_0 %uint_16
+%b_ptr = OpAccessChain %ptr_u8 %varB %uint_0 %uint_0
+%b_frag = OpCooperativeMatrixLoadKHR %use_b %b_ptr %uint_0 %uint_16
+%r = OpCooperativeMatrixMulAddKHR %acc_t %a_frag %b_frag %c0
+%c_ptr = OpAccessChain %ptr_i32 %varC %uint_0 %uint_0
+OpCooperativeMatrixStoreKHR %c_ptr %r %uint_0 %uint_16
+OpReturn
+OpFunctionEnd

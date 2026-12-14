@@ -1,0 +1,38 @@
+; Minimal SPV_INTEL_int4 cooperative-matrix module (falsification probe).
+; If AMDVLK's SPIR-V frontend accepts Int4CooperativeMatrixINTEL in the
+; Vulkan environment, vkCreateShaderModule succeeds; expected: rejected.
+OpCapability Shader
+OpCapability CooperativeMatrixKHR
+OpCapability Int4TypeINTEL
+OpCapability Int4CooperativeMatrixINTEL
+OpExtension "SPV_INTEL_int4"
+OpExtension "SPV_KHR_cooperative_matrix"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 32 1 1
+
+%void = OpTypeVoid
+%uint = OpTypeInt 32 0
+%i4s = OpTypeInt 4 1
+%uint_3 = OpConstant %uint 3
+%uint_16 = OpConstant %uint 16
+%uint_2 = OpConstant %uint 2
+%uint_0 = OpConstant %uint 0
+%uint_1 = OpConstant %uint 1
+%acc_t = OpTypeCooperativeMatrixKHR %i4s %uint_3 %uint_16 %uint_16 %uint_2
+%use_a = OpTypeCooperativeMatrixKHR %i4s %uint_3 %uint_16 %uint_16 %uint_0
+%use_b = OpTypeCooperativeMatrixKHR %i4s %uint_3 %uint_16 %uint_16 %uint_1
+%fn = OpTypeFunction %void
+
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%a = OpVariable %use_a Function
+%b = OpVariable %use_b Function
+%c = OpVariable %acc_t Function
+%av = OpLoad %use_a %a
+%bv = OpLoad %use_b %b
+%cv = OpLoad %acc_t %c
+%r = OpCooperativeMatrixMulAddKHR %acc_t %av %bv %cv
+OpStore %c %r
+OpReturn
+OpFunctionEnd
