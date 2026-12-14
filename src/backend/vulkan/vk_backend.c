@@ -4,6 +4,7 @@
 #include <string.h>
 #include "conv_comp_spv.h"
 #include "conv_tiled_comp_spv.h"
+#include "conv_tiled_f16_comp_spv.h"
 #include "conv_int4_comp_spv.h"
 #include "gemm_coop_f16_comp_spv.h"
 #include "gemm_coop_f16_tiled_comp_spv.h"
@@ -24,7 +25,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
     int has_coop_matrix;
     uint32_t subgroup_size;
     VkQueryPool time_pool;
@@ -329,6 +330,16 @@ lecnn_status vk_dispatch_conv(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer*
     return dispatch(c, c->pipe_conv, in, w, bias, out, NULL, &p, sizeof(p),
                     (wout + 15) / 16, (hout + 7) / 8, n * (cout / ocb));
 }
+lecnn_status vk_dispatch_conv_tiled_f16(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
+                                        uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
+                                        uint32_t kh, uint32_t kw, int32_t ph, int32_t pw, uint32_t relu) {
+    if (!c->pipe_conv_tiled_f16 || kh > 5 || kw > 5 || cout % 4) return LECNN_ERR_UNSUPPORTED;
+    conv_push_t p = { n, cin, h, wd, cout, kh, kw, 1, 1, ph, pw, relu, 1, 4 };
+    uint32_t hout = (h + 2u * (uint32_t)ph - kh) + 1;
+    uint32_t wout = (wd + 2u * (uint32_t)pw - kw) + 1;
+    return dispatch(c, c->pipe_conv_tiled_f16, in, w, bias, out, NULL, &p, sizeof(p),
+                    (wout + 15) / 16, (hout + 7) / 8, n * (cout / 4));
+}
 lecnn_status vk_dispatch_conv_int4(vk_ctx* c, vk_buffer* in, vk_buffer* wpacked, vk_buffer* scales,
                                    vk_buffer* bias, vk_buffer* out,
                                    uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
@@ -504,6 +515,7 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     vkCreatePipelineCache(c->device, &cci, NULL, &c->pipe_cache);
     c->pipe_conv = make_pipeline(c, conv_comp_spv, sizeof(conv_comp_spv) / 4);
     c->pipe_conv_tiled = make_pipeline(c, conv_tiled_comp_spv, sizeof(conv_tiled_comp_spv) / 4);
+    if (has_fp16) c->pipe_conv_tiled_f16 = make_pipeline(c, conv_tiled_f16_comp_spv, sizeof(conv_tiled_f16_comp_spv) / 4);
     c->pipe_conv_int4 = make_pipeline(c, conv_int4_comp_spv, sizeof(conv_int4_comp_spv) / 4);
     c->has_coop_matrix = has_coop;
     if (has_coop) {
@@ -539,6 +551,7 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->time_pool) vkDestroyQueryPool(c->device, c->time_pool, NULL);
     if (c->pipe_conv) vkDestroyPipeline(c->device, c->pipe_conv, NULL);
     if (c->pipe_conv_tiled) vkDestroyPipeline(c->device, c->pipe_conv_tiled, NULL);
+    if (c->pipe_conv_tiled_f16) vkDestroyPipeline(c->device, c->pipe_conv_tiled_f16, NULL);
     if (c->pipe_conv_int4) vkDestroyPipeline(c->device, c->pipe_conv_int4, NULL);
     if (c->pipe_gemm_coop) vkDestroyPipeline(c->device, c->pipe_gemm_coop, NULL);
     if (c->pipe_gemm_coop_tiled) vkDestroyPipeline(c->device, c->pipe_gemm_coop_tiled, NULL);

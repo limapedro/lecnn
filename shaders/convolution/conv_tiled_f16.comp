@@ -1,0 +1,88 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+/* FP16 variant of the shared-memory tiled direct convolution: inputs and
+ * weights are FP16 in global memory (half the traffic), converted to FP32
+ * on LDS load; accumulation and output are FP32. Dense only, groups==1. */
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer Input { float16_t in_data[]; };
+layout(set = 0, binding = 1) readonly buffer Weight { float16_t w_data[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float b_data[]; };
+layout(set = 0, binding = 3) buffer Output { float out_data[]; };
+layout(push_constant) uniform Push {
+    uint n, cin, h, w, cout, kh, kw, stride_h, stride_w;
+    int pad_h, pad_w;
+    uint relu;
+    uint groups;
+    uint ocb;
+} p;
+
+shared float tile[16][24];      /* [y][x] input halo, max 12 rows x 20 cols used (+slack) */
+shared float wt[4][25];         /* [oc][ky*kw+kx] */
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;   /* 0..15 */
+    uint ly = gl_LocalInvocationID.y;   /* 0..7  */
+    uint tid = ly * 16u + lx;           /* 0..127 */
+    uint ox = gl_WorkGroupID.x * 16u + lx;
+    uint oy = gl_WorkGroupID.y * 8u + ly;
+    uint z = gl_WorkGroupID.z;
+    uint hout = (p.h + 2u * uint(p.pad_h) - p.kh) / p.stride_h + 1u;
+    uint wout = (p.w + 2u * uint(p.pad_w) - p.kw) / p.stride_w + 1u;
+    uint oc_groups = p.cout / 4u;
+    bool live = (ox < wout && oy < hout && z < p.n * oc_groups);
+    uint oc_base = live ? (z % oc_groups) * 4u : 0u;
+    uint n = live ? (z / oc_groups) : 0u;
+
+    float acc0 = live ? b_data[oc_base] : 0.0;
+    float acc1 = live ? b_data[oc_base + 1u] : 0.0;
+    float acc2 = live ? b_data[oc_base + 2u] : 0.0;
+    float acc3 = live ? b_data[oc_base + 3u] : 0.0;
+
+    uint tile_w = 16u + p.kw - 1u;
+    uint tile_h = 8u + p.kh - 1u;
+    uint tile_n = tile_w * tile_h;
+    int gx0 = int(gl_WorkGroupID.x * 16u) * int(p.stride_w) - p.pad_w;
+    int gy0 = int(gl_WorkGroupID.y * 8u) * int(p.stride_h) - p.pad_h;
+
+    for (uint ic = 0; ic < p.cin; ic++) {
+        /* cooperative input tile load (zero outside image) */
+        for (uint idx = tid; idx < tile_n; idx += 128u) {
+            uint tx = idx % tile_w;
+            uint ty = idx / tile_w;
+            int ix = gx0 + int(tx);
+            int iy = gy0 + int(ty);
+            float v = 0.0;
+            if (ix >= 0 && iy >= 0 && ix < int(p.w) && iy < int(p.h))
+                v = in_data[((n * p.cin + ic) * p.h + uint(iy)) * p.w + uint(ix)];
+            tile[ty][tx] = v;
+        }
+        /* weight slab load: 4 * kh * kw values */
+        uint wn = 4u * p.kh * p.kw;
+        for (uint idx = tid; idx < wn; idx += 128u) {
+            uint o = idx / (p.kh * p.kw);
+            uint r = idx % (p.kh * p.kw);
+            wt[o][r] = w_data[(oc_base + o) * p.cin * p.kh * p.kw + ic * p.kh * p.kw + r];
+        }
+        barrier();
+        if (live) {
+            for (uint ky = 0; ky < p.kh; ky++)
+            for (uint kx = 0; kx < p.kw; kx++) {
+                float iv = tile[ly + ky][lx + kx];
+                uint r = ky * p.kw + kx;
+                acc0 += iv * wt[0][r];
+                acc1 += iv * wt[1][r];
+                acc2 += iv * wt[2][r];
+                acc3 += iv * wt[3][r];
+            }
+        }
+        barrier();
+    }
+    if (!live) return;
+    uint obase = ((n * p.cout + oc_base) * hout + oy) * wout + ox;
+    uint ostride = hout * wout;
+    if (p.relu != 0u) { acc0 = max(acc0, 0.0); acc1 = max(acc1, 0.0); acc2 = max(acc2, 0.0); acc3 = max(acc3, 0.0); }
+    out_data[obase] = acc0;
+    out_data[obase + ostride] = acc1;
+    out_data[obase + 2u * ostride] = acc2;
+    out_data[obase + 3u * ostride] = acc3;
+}

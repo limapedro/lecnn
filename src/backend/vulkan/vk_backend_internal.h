@@ -24,6 +24,12 @@ lecnn_status vk_dispatch_conv(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffe
                               vk_buffer* out, uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
                               uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
                               int32_t ph, int32_t pw, uint32_t relu, uint32_t groups);
+/* Tiled FP16-input direct conv (dense stride-1): in/w are FP16 buffers,
+ * bias+output FP32. Returns UNSUPPORTED when the coop/GEMM prerequisites
+ * (shaderFloat16 feature) are absent — pipeline is null then. */
+lecnn_status vk_dispatch_conv_tiled_f16(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias,
+                                        vk_buffer* out, uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
+                                        uint32_t cout, uint32_t kh, uint32_t kw, int32_t ph, int32_t pw, uint32_t relu);
 /* INT4 weight-only conv: wpacked holds nibbles packed 8-per-uint32. */
 lecnn_status vk_dispatch_conv_int4(vk_ctx* ctx, vk_buffer* in, vk_buffer* wpacked,
                                    vk_buffer* scales, vk_buffer* bias, vk_buffer* out,

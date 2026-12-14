@@ -192,6 +192,28 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
                             break;
                         }
                         if (eligible && nd->bias == UINT32_MAX) return LECNN_ERR_INVALID_ARGUMENT;
+                        /* Tiled FP16 direct conv (dense stride-1, any k<=5, bias fused in-shader). */
+                        if (nd->bias != UINT32_MAX && (nd->groups <= 1) && nd->stride_h == 1 && nd->stride_w == 1 &&
+                            w->shape[2] <= 5 && w->shape[3] <= 5 && (w->shape[0] % 4 == 0) && out->dtype == LECNN_F32) {
+                            vk_buffer* wbuf16 = (vk_buffer*)w->device_buffer;
+                            if (!wbuf16) {
+                                wbuf16 = vk_buffer_acquire(vk, w->size_bytes);
+                                if (!wbuf16 || vk_upload(vk, wbuf16, w->data, w->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
+                                w->device_buffer = wbuf16;
+                            }
+                            lecnn_tensor* bt = &graph->slots[nd->bias];
+                            vk_buffer* bbuf16 = (vk_buffer*)bt->device_buffer;
+                            if (!bbuf16) {
+                                bbuf16 = vk_buffer_acquire(vk, bt->size_bytes);
+                                if (!bbuf16 || vk_upload(vk, bbuf16, bt->data, bt->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
+                                bt->device_buffer = bbuf16;
+                            }
+                            if (vk_dispatch_conv_tiled_f16(vk, inbuf2, wbuf16, bbuf16, outbuf,
+                                (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                                (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
+                                nd->pad_h, nd->pad_w, nd->relu) == LECNN_OK) break;
+                            /* UNSUPPORTED (no shaderFloat16 pipeline): fall through to CPU fallback */
+                        }
                         /* Fallback: flush batch, CPU conv on dequantized temps, upload result. */
                         {
                             lecnn_tensor fin, fw, fo;
