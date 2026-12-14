@@ -98,18 +98,64 @@ static vk_buffer* buffer_create(vk_ctx* c, size_t bytes) {
     b->size = bytes; b->in_use = 1; b->next_free = c->all; c->all = b;
     return b;
 }
+static void buffer_destroy(vk_ctx* c, vk_buffer* b);
+#define LECNN_POOL_RETIRE_BYTES (32u * 1024u * 1024u)
+static void pool_trim_large_free(vk_ctx* c) {
+    vk_buffer* b = c->all;
+    while (b) {
+        vk_buffer* nx = b->next_free;
+        if (!b->in_use && b->size > LECNN_POOL_RETIRE_BYTES) buffer_destroy(c, b);
+        b = nx;
+    }
+}
 vk_buffer* vk_buffer_acquire(vk_ctx* c, size_t bytes) {
     /* Exact-size reuse only: best-fit (size >= requested) was tried and
        corrupted results (oversized buffers alias descriptor ranges across
-       batched dispatches). Known limitation: the pool retains every distinct
-       size ever allocated, so very large graphs (e.g. RRDB at 720p) can
-       exhaust VRAM across distinct activation sizes; an arena/sub-allocator
-       is future work. */
+       batched dispatches). Large buffers (>32MB) are retired on release and
+       destroyed at batch end (see vk_buffer_release), so distinct-size
+       retention cannot exhaust VRAM on large graphs. */
     for (vk_buffer* b = c->all; b; b = b->next_free)
         if (!b->in_use && b->size == bytes) { b->in_use = 1; return b; }
-    return buffer_create(c, bytes);
+    vk_buffer* nb = buffer_create(c, bytes);
+    if (!nb) {
+        /* OOM: flush any pending batch (completes its commands), trim cached
+           large buffers, retry once. */
+        if (c->batching) vk_batch_end(c);
+        pool_trim_large_free(c);
+        nb = buffer_create(c, bytes);
+    }
+    return nb;
 }
-void vk_buffer_release(vk_ctx* c, vk_buffer* b) { (void)c; if (b) b->in_use = 0; }
+/* Large buffers are retired, not cached: the exact-fit pool otherwise
+ * retains every distinct activation size forever (RRDB at 720p exhausted
+ * VRAM). Retired buffers are destroyed at batch end (no pending commands
+ * can reference them after submit+wait). */
+static void buffer_destroy(vk_ctx* c, vk_buffer* b) {
+    /* unlink from all-list */
+    vk_buffer** pp = &c->all;
+    while (*pp && *pp != b) pp = &(*pp)->next_free;
+    if (*pp == b) *pp = b->next_free;
+    vkDestroyBuffer(c->device, b->buffer, NULL);
+    vkFreeMemory(c->device, b->memory, NULL);
+    free(b);
+}
+void vk_buffer_release(vk_ctx* c, vk_buffer* b) {
+    if (!b) return;
+    if (b->size > LECNN_POOL_RETIRE_BYTES) {
+        if (c->batching) { b->retired = 1; return; } /* destroyed at batch end */
+        buffer_destroy(c, b);
+        return;
+    }
+    b->in_use = 0;
+}
+static void retire_sweep(vk_ctx* c) {
+    vk_buffer* b = c->all;
+    while (b) {
+        vk_buffer* nx = b->next_free;
+        if (b->retired) buffer_destroy(c, b);
+        b = nx;
+    }
+}
 void vk_buffer_free_all(vk_ctx* c) {
     if (!c) return;
     vk_buffer* b = c->all;
@@ -182,6 +228,7 @@ lecnn_status vk_batch_end(vk_ctx* c) {
     }
     pend_destroy_all(c);
     vkResetDescriptorPool(c->device, c->desc_pool, 0);
+    if (st == LECNN_OK) retire_sweep(c);
     return st;
 }
 double vk_last_gpu_ms(vk_ctx* c) { return c ? c->last_gpu_ms : 0.0; }

@@ -506,9 +506,9 @@ int main(int argc, char** argv) {
     if (run_f16_3x3_be(LECNN_BACKEND_VULKAN, iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_int4_1x1_k(iters, &b, 1) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_int4_1x1_k(iters, &b, 3) != LECNN_OK) printf("Vulkan unavailable.\n");
-    printf("-- ESRGAN end-to-end (640x360: 720p exceeds exact-fit pool memory, see vk_backend buffer pool note) --\n");
-    if (run_esrgan(640, 360, 2, 0) != LECNN_OK) printf("ESRGAN FP32 unavailable.\n");
-    if (run_esrgan(640, 360, 2, 1) != LECNN_OK) printf("ESRGAN FP16 unavailable.\n");
+    printf("-- ESRGAN end-to-end --\n");
+    if (run_esrgan(1280, 720, 2, 0) != LECNN_OK) printf("ESRGAN FP32 unavailable.\n");
+    if (run_esrgan(1280, 720, 2, 1) != LECNN_OK) printf("ESRGAN FP16 unavailable.\n");
     printf("-- ESPCN end-to-end FP16 --\n");
     if (run_espcn_fp16(1280, 720, iters > 3 ? 3 : iters) != LECNN_OK) printf("Vulkan unavailable.\n");
 #ifdef LECNN_WITH_VULKAN

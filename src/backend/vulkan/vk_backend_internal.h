@@ -8,6 +8,7 @@ typedef struct vk_buffer {
     size_t size;
     struct vk_buffer* next_free; /* pool freelist link when idle */
     int in_use;
+    int retired; /* >threshold size: destroy at batch end instead of reuse */
 } vk_buffer;
 vk_ctx* vk_create_ctx(char* name_out, size_t name_cap);
 void vk_destroy_ctx(vk_ctx* ctx);
