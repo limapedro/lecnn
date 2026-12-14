@@ -1,0 +1,11 @@
+#version 450
+/* out[idx] += bias[idx / hw]  (per-output-channel bias epilogue) */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) buffer Data { float data[]; };
+layout(set = 0, binding = 1) readonly buffer Bias { float bias[]; };
+layout(push_constant) uniform Push { uint count; uint hw; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    data[i] += bias[i / p.hw];
+}

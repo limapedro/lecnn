@@ -209,6 +209,58 @@ static void run_coop_gemm(void) {
 }
 #endif /* LECNN_WITH_VULKAN */
 
+/* 1x1 conv 64->64 at 128x128: FP32 (tiled direct) vs FP16 (coop-matrix GEMM). */
+static lecnn_status run_conv1x1(lecnn_backend_kind be, int fp16, int iters, double* avg_ms) {
+    lecnn_graph* g = lecnn_graph_create();
+    uint32_t in = lecnn_graph_add_slot(g);
+    int64_t ish[4] = { 1, 64, 128, 128 };
+    lecnn_tensor_create(&g->slots[in], fp16 ? LECNN_F16 : LECNN_F32, 4, ish);
+    uint32_t seed = 99;
+    if (!fp16) lecnn_tensor_fill_random(&g->slots[in], 0.1f, &seed);
+    else {
+        int64_t n = lecnn_tensor_numel(&g->slots[in]);
+        uint16_t* h = (uint16_t*)g->slots[in].data;
+        for (int64_t i = 0; i < n; i++) { seed = seed * 1664525u + 1013904223u; h[i] = lecnn_float_to_half(((float)((seed >> 8) & 0xFFFFFFu) / 16777216.0f * 2.0f - 1.0f) * 0.1f); }
+    }
+    g->input_slot = in;
+    int64_t ws[4] = { 64, 64, 1, 1 };
+    uint32_t wi = lecnn_graph_add_weight(g, fp16 ? LECNN_F16 : LECNN_F32, 4, ws);
+    if (!fp16) lecnn_tensor_fill_random(&g->slots[wi], 0.02f, &seed);
+    else {
+        lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+        lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+        lecnn_tensor_fill_random(&wf, 0.02f, &seed);
+        uint16_t* h = (uint16_t*)g->slots[wi].data;
+        int64_t n = lecnn_tensor_numel(&wf);
+        for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(wf.data[i]);
+        lecnn_tensor_release(&wf);
+    }
+    int64_t bs[4] = { 64, 1, 1, 1 };
+    uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+    uint32_t o = lecnn_graph_add_slot(g);
+    lecnn_node nd; memset(&nd, 0, sizeof(nd));
+    nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+    nd.weight = wi; nd.bias = bi; nd.output = o;
+    nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 0; nd.groups = 1; nd.relu = 1;
+    lecnn_graph_add_node(g, &nd);
+    g->output_slot = o;
+    lecnn_context* ctx = NULL;
+    lecnn_status st = lecnn_context_create(&ctx, be);
+    if (st) { lecnn_graph_destroy(g); return st; }
+    double tot = 0;
+    for (int i = 0; i < iters; i++) {
+        st = lecnn_graph_execute(ctx, g);
+        if (st) break;
+        tot += lecnn_context_last_execute_ms(ctx);
+    }
+    *avg_ms = iters ? tot / iters : 0;
+    printf("%-8s %-9s device=%-38s avg %.3f ms/iter (wall) gpu=%.3f ms (1x1 conv 64->64 @128x128)\n",
+           be == LECNN_BACKEND_VULKAN ? "vulkan" : "cpu", fp16 ? "fp16" : "fp32",
+           lecnn_context_device_name(ctx), *avg_ms, lecnn_context_last_gpu_ms(ctx));
+    lecnn_context_destroy(ctx);
+    lecnn_graph_destroy(g);
+    return st;
+}
 int main(int argc, char** argv) {
     int iters = 20;
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--iters")) iters = atoi(argv[i + 1]);
@@ -225,6 +277,9 @@ int main(int argc, char** argv) {
     if (run_int4(LECNN_BACKEND_VULKAN, iters, &b) != LECNN_OK) printf("Vulkan unavailable on this machine.\n");
     printf("-- residual chain (batched dispatch) --\n");
     if (run_chain(LECNN_BACKEND_VULKAN, iters, &b) != LECNN_OK) printf("Vulkan unavailable on this machine.\n");
+    printf("-- 1x1 conv FP32 vs FP16 (coop GEMM) --\n");
+    if (run_conv1x1(LECNN_BACKEND_VULKAN, 0, iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
+    if (run_conv1x1(LECNN_BACKEND_VULKAN, 1, iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
 #ifdef LECNN_WITH_VULKAN
     printf("-- cooperative-matrix FP16 GEMM (prototype) --\n");
     run_coop_gemm();

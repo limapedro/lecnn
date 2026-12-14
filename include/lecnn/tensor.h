@@ -85,6 +85,10 @@ lecnn_status lecnn_tensor_resize_nodata(lecnn_tensor* t, int32_t dims, const int
 void lecnn_tensor_fill(lecnn_tensor* t, float value);            /* F32 only in v0.1 */
 void lecnn_tensor_fill_random(lecnn_tensor* t, float scale, uint32_t* seed); /* deterministic, F32 */
 
+/* FP16 <-> FP32 bit conversions (round-to-nearest-even). */
+uint16_t lecnn_float_to_half(float f);
+float lecnn_half_to_float(uint16_t h);
+
 #ifdef __cplusplus
 }
 #endif

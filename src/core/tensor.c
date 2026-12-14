@@ -63,6 +63,45 @@ void lecnn_tensor_fill(lecnn_tensor* t, float v) {
     int64_t n = lecnn_tensor_numel(t);
     for (int64_t i = 0; i < n; i++) t->data[i] = v;
 }
+uint16_t lecnn_float_to_half(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int exp = (int)((x >> 23) & 0xFF) - 112;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u | (mant ? 0x200u : 0));
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        uint32_t m = mant | 0x800000u;
+        int shift = 14 - exp;
+        uint32_t h = m >> shift;
+        if ((m >> (shift - 1)) & 1u) h++;
+        return (uint16_t)(sign | h);
+    }
+    uint32_t h = sign | ((uint32_t)exp << 10) | (mant >> 13);
+    if (mant & 0x1000u) h++;
+    return (uint16_t)h;
+}
+float lecnn_half_to_float(uint16_t h) {
+    uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    int exp = (h >> 10) & 0x1F;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (!mant) { bits = sign; }
+        else { /* subnormal -> normalize */
+            int e = -14;
+            uint32_t m = mant;
+            while (!(m & 0x400u)) { m <<= 1; e--; }
+            m &= 0x3FFu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((uint32_t)(exp - 15 + 127) << 23) | (mant << 13);
+    }
+    float f; memcpy(&f, &bits, 4); return f;
+}
 void lecnn_tensor_fill_random(lecnn_tensor* t, float scale, uint32_t* seed) {
     if (!t || !t->data || t->dtype != LECNN_F32 || !seed) return;
     int64_t n = lecnn_tensor_numel(t);

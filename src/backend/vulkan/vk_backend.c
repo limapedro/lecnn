@@ -13,6 +13,7 @@
 #include "add_comp_spv.h"
 #include "mul_comp_spv.h"
 #include "clamp_comp_spv.h"
+#include "bias_add_comp_spv.h"
 
 struct vk_ctx {
     VkInstance instance;
@@ -23,7 +24,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
     int has_coop_matrix;
     uint32_t subgroup_size;
     VkQueryPool time_pool;
@@ -373,6 +374,11 @@ lecnn_status vk_dispatch_clamp(vk_ctx* c, vk_buffer* buf, uint64_t count, float 
     clamp_push_t p = { (uint32_t)count, lo, hi };
     return dispatch(c, c->pipe_clamp, buf, NULL, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
+typedef struct { uint32_t count; uint32_t hw; } bias_push_t;
+lecnn_status vk_dispatch_bias_add(vk_ctx* c, vk_buffer* data, vk_buffer* bias, uint64_t count, uint32_t hw) {
+    bias_push_t p = { (uint32_t)count, hw };
+    return dispatch(c, c->pipe_bias, data, bias, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+}
 vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     vk_ctx* c = (vk_ctx*)calloc(1, sizeof(vk_ctx));
     if (!c) return NULL;
@@ -510,7 +516,8 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     c->pipe_add = make_pipeline(c, add_comp_spv, sizeof(add_comp_spv) / 4);
     c->pipe_mul = make_pipeline(c, mul_comp_spv, sizeof(mul_comp_spv) / 4);
     c->pipe_clamp = make_pipeline(c, clamp_comp_spv, sizeof(clamp_comp_spv) / 4);
-    if (!c->pipe_conv || !c->pipe_ps || !c->pipe_relu || !c->pipe_add || !c->pipe_mul || !c->pipe_clamp) { fprintf(stderr, "[lecnn-vk] pipeline creation failed conv=%p ps=%p relu=%p add=%p mul=%p clamp=%p\n", (void*)c->pipe_conv, (void*)c->pipe_ps, (void*)c->pipe_relu, (void*)c->pipe_add, (void*)c->pipe_mul, (void*)c->pipe_clamp); vk_destroy_ctx(c); return NULL; }
+    c->pipe_bias = make_pipeline(c, bias_add_comp_spv, sizeof(bias_add_comp_spv) / 4);
+    if (!c->pipe_conv || !c->pipe_ps || !c->pipe_relu || !c->pipe_add || !c->pipe_mul || !c->pipe_clamp || !c->pipe_bias) { fprintf(stderr, "[lecnn-vk] pipeline creation failed (conv/ps/relu/add/mul/clamp/bias)\n"); vk_destroy_ctx(c); return NULL; }
     {   /* GPU timestamp queries for honest kernel-time measurement */
         VkQueryPoolCreateInfo qci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
         qci.queryType = VK_QUERY_TYPE_TIMESTAMP; qci.queryCount = 2;
@@ -541,6 +548,7 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_add) vkDestroyPipeline(c->device, c->pipe_add, NULL);
     if (c->pipe_mul) vkDestroyPipeline(c->device, c->pipe_mul, NULL);
     if (c->pipe_clamp) vkDestroyPipeline(c->device, c->pipe_clamp, NULL);
+    if (c->pipe_bias) vkDestroyPipeline(c->device, c->pipe_bias, NULL);
     if (c->pipe_cache) vkDestroyPipelineCache(c->device, c->pipe_cache, NULL);
     if (c->layout) vkDestroyPipelineLayout(c->device, c->layout, NULL);
     if (g_set_layout) { vkDestroyDescriptorSetLayout(c->device, g_set_layout, NULL); g_set_layout = VK_NULL_HANDLE; }

@@ -79,6 +79,28 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
     }
     return LECNN_ERR_UNSUPPORTED;
 }
+/* Convert any F32/F16 tensor to a fresh F32 temp (zero-init dst first). */
+static lecnn_status tensor_to_f32(const lecnn_tensor* src, lecnn_tensor* dst) {
+    lecnn_status st = lecnn_tensor_create(dst, LECNN_F32, src->dims, src->shape);
+    if (st != LECNN_OK) return st;
+    int64_t n = lecnn_tensor_numel(src);
+    if (src->dtype == LECNN_F32) { memcpy(dst->data, src->data, (size_t)n * 4); }
+    else if (src->dtype == LECNN_F16) {
+        const uint16_t* h = (const uint16_t*)src->data;
+        for (int64_t i = 0; i < n; i++) dst->data[i] = lecnn_half_to_float(h[i]);
+    } else { lecnn_tensor_release(dst); return LECNN_ERR_UNSUPPORTED; }
+    return LECNN_OK;
+}
+/* Write F32 values into dst tensor storage (F32 copy or F16 pack). */
+static void f32_write_to_tensor(const float* src, lecnn_tensor* dst) {
+    int64_t n = lecnn_tensor_numel(dst);
+    if (!dst->data) dst->data = (float*)calloc(1, dst->size_bytes ? dst->size_bytes : 4);
+    if (dst->dtype == LECNN_F16) {
+        uint16_t* h = (uint16_t*)dst->data;
+        for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(src[i]);
+    } else if (dst->data) memcpy(dst->data, src, (size_t)n * 4);
+}
+
 /* last node index consuming slot (UINT32_MAX if output/weight/persistent) */
 static uint32_t last_use(const lecnn_graph* g, uint32_t slot) {
     uint32_t last = UINT32_MAX;
@@ -123,7 +145,12 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
             lecnn_tensor* in = &graph->slots[nd->inputs[0]];
             lecnn_tensor* out = &graph->slots[nd->output];
             /* free host data of transient to save CPU RAM during GPU path */
-            if (nd->op != LECNN_OP_RELU && nd->op != LECNN_OP_LEAKY_RELU && nd->op != LECNN_OP_CLAMP) { free(out->data); out->data = NULL; out->size_bytes = (size_t)lecnn_tensor_numel(out) * 4; }
+            if (nd->op != LECNN_OP_RELU && nd->op != LECNN_OP_LEAKY_RELU && nd->op != LECNN_OP_CLAMP) {
+                free(out->data); out->data = NULL;
+                int64_t on = lecnn_tensor_numel(out);
+                out->size_bytes = (out->dtype == LECNN_I4 || out->dtype == LECNN_FP4)
+                    ? (size_t)((on + 1) / 2) : (size_t)on * lecnn_dtype_size(out->dtype);
+            }
             vk_buffer* outbuf = (vk_buffer*)out->device_buffer;
             int in_place = (nd->op == LECNN_OP_RELU || nd->op == LECNN_OP_LEAKY_RELU || nd->op == LECNN_OP_CLAMP);
             if (in_place && in == out) outbuf = (vk_buffer*)in->device_buffer;
@@ -137,6 +164,50 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
             switch (nd->op) {
                 case LECNN_OP_CONV2D: {
                     lecnn_tensor* w = &graph->slots[nd->weight];
+                    if (w->dtype == LECNN_F16 && in->dtype == LECNN_F16) { /* FP16 coop-matrix GEMM (1x1) */
+                        uint32_t M = (uint32_t)w->shape[0], K = (uint32_t)in->shape[1];
+                        uint32_t HW = (uint32_t)(in->shape[2] * in->shape[3]);
+                        int eligible = vk_has_coop_matrix(vk) && nd->weight != UINT32_MAX &&
+                            w->shape[2] == 1 && w->shape[3] == 1 && nd->stride_h == 1 && nd->stride_w == 1 &&
+                            nd->pad_h == 0 && nd->pad_w == 0 && (nd->groups <= 1) &&
+                            in->shape[0] == 1 && out->dtype == LECNN_F32 &&
+                            (M % 16 == 0) && (HW % 16 == 0) && (K % 16 == 0);
+                        if (eligible && nd->bias != UINT32_MAX) {
+                            vk_buffer* wbuf16 = (vk_buffer*)w->device_buffer;
+                            if (!wbuf16) {
+                                wbuf16 = vk_buffer_acquire(vk, w->size_bytes);
+                                if (!wbuf16 || vk_upload(vk, wbuf16, w->data, w->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
+                                w->device_buffer = wbuf16;
+                            }
+                            lecnn_tensor* bt = &graph->slots[nd->bias];
+                            vk_buffer* bbuf16 = (vk_buffer*)bt->device_buffer;
+                            if (!bbuf16) {
+                                bbuf16 = vk_buffer_acquire(vk, bt->size_bytes);
+                                if (!bbuf16 || vk_upload(vk, bbuf16, bt->data, bt->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
+                                bt->device_buffer = bbuf16;
+                            }
+                            if (vk_dispatch_gemm_coop_f16(vk, wbuf16, inbuf2, outbuf, M, HW, K) != LECNN_OK) return LECNN_ERR_BACKEND;
+                            if (vk_dispatch_bias_add(vk, outbuf, bbuf16, (uint64_t)lecnn_tensor_numel(out), HW) != LECNN_OK) return LECNN_ERR_BACKEND;
+                            if (nd->relu && vk_dispatch_relu(vk, outbuf, (uint64_t)lecnn_tensor_numel(out), 0.0f) != LECNN_OK) return LECNN_ERR_BACKEND;
+                            break;
+                        }
+                        if (eligible && nd->bias == UINT32_MAX) return LECNN_ERR_INVALID_ARGUMENT;
+                        /* Fallback: flush batch, CPU conv on dequantized temps, upload result. */
+                        {
+                            lecnn_tensor fin, fw, fo;
+                            memset(&fin, 0, sizeof(fin)); memset(&fw, 0, sizeof(fw)); memset(&fo, 0, sizeof(fo));
+                            if (!in->data) in->data = (float*)calloc(1, in->size_bytes);
+                            if (!in->data || vk_download(vk, inbuf2, in->data, in->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
+                            lecnn_status s2 = tensor_to_f32(in, &fin);
+                            if (!s2) s2 = tensor_to_f32(w, &fw);
+                            const lecnn_tensor* bb = nd->bias != UINT32_MAX ? &graph->slots[nd->bias] : NULL;
+                            if (!s2) s2 = lecnn_cpu_conv2d(&fin, &fw, bb, &fo, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
+                            if (!s2) { f32_write_to_tensor(fo.data, out); s2 = vk_upload(vk, outbuf, out->data, out->size_bytes); }
+                            lecnn_tensor_release(&fin); lecnn_tensor_release(&fw); lecnn_tensor_release(&fo);
+                            if (s2 != LECNN_OK) return s2;
+                            break;
+                        }
+                    }
                     if (w->dtype == LECNN_I4) { /* INT4 weight-only conv (dense) */
                         if (!w->scales || w->num_scales < (uint32_t)w->shape[0] || nd->bias == UINT32_MAX) return LECNN_ERR_INVALID_ARGUMENT;
                         lecnn_tensor* bt = &graph->slots[nd->bias];
@@ -270,7 +341,23 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
             case LECNN_OP_CONV2D: {
                 const lecnn_tensor* w = &graph->slots[nd->weight];
                 const lecnn_tensor* b = nd->bias != UINT32_MAX ? &graph->slots[nd->bias] : NULL;
-                if (w->dtype == LECNN_I4) { /* dequantize weights, then reference conv */
+                if (w->dtype == LECNN_F16 || in->dtype == LECNN_F16) { /* FP16 oracle: dequantize, conv, requantize out */
+                    lecnn_tensor fin, fw, fo;
+                    memset(&fin, 0, sizeof(fin)); memset(&fw, 0, sizeof(fw)); memset(&fo, 0, sizeof(fo));
+                    st = tensor_to_f32(in, &fin);
+                    if (!st) st = tensor_to_f32(w, &fw);
+                    if (!st) st = lecnn_cpu_conv2d(&fin, &fw, b, &fo, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
+                    if (!st) {
+                        if (out->dtype == LECNN_F16) {
+                            st = lecnn_tensor_resize(out, fo.dims, fo.shape);
+                            if (!st) f32_write_to_tensor(fo.data, out);
+                        } else {
+                            st = lecnn_tensor_resize(out, fo.dims, fo.shape);
+                            if (!st && out->data) memcpy(out->data, fo.data, (size_t)lecnn_tensor_numel(&fo) * 4);
+                        }
+                    }
+                    lecnn_tensor_release(&fin); lecnn_tensor_release(&fw); lecnn_tensor_release(&fo);
+                } else if (w->dtype == LECNN_I4) { /* dequantize weights, then reference conv */
                     if (!w->scales) { st = LECNN_ERR_INVALID_ARGUMENT; break; }
                     lecnn_tensor dw; memset(&dw, 0, sizeof(dw));
                     st = lecnn_tensor_create(&dw, LECNN_F32, w->dims, w->shape);

@@ -42,3 +42,4 @@ lecnn_status vk_dispatch_relu(vk_ctx* ctx, vk_buffer* buf, uint64_t count, float
 lecnn_status vk_dispatch_add(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count);
 lecnn_status vk_dispatch_mul(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count);
 lecnn_status vk_dispatch_clamp(vk_ctx* ctx, vk_buffer* buf, uint64_t count, float lo, float hi);
+lecnn_status vk_dispatch_bias_add(vk_ctx* ctx, vk_buffer* data, vk_buffer* bias, uint64_t count, uint32_t hw);

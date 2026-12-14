@@ -295,6 +295,63 @@ int main(void) {
         if (iv) lecnn_graph_destroy(iv);
         if (if32) lecnn_graph_destroy(if32);
     }
+    /* 11. FP16 1x1 conv via cooperative-matrix GEMM: CPU oracle vs Vulkan */
+    {
+        lecnn_graph* fc = NULL; lecnn_graph* fv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 64, 8, 8};
+            lecnn_tensor_create(&g->slots[in], LECNN_F16, 4, ish);
+            uint32_t sd = 19;
+            {   /* fill packed f16 from f32 random */
+                int64_t n = lecnn_tensor_numel(&g->slots[in]);
+                uint16_t* h = (uint16_t*)g->slots[in].data;
+                for (int64_t i = 0; i < n; i++) {
+                    sd = sd * 1664525u + 1013904223u;
+                    float u = (float)((sd >> 8) & 0xFFFFFFu) / 16777216.0f;
+                    h[i] = lecnn_float_to_half((u * 2.0f - 1.0f) * 0.3f);
+                }
+            }
+            g->input_slot = in;
+            int64_t ws[4] = {32, 64, 1, 1};
+            uint32_t wi = lecnn_graph_add_weight(g, LECNN_F16, 4, ws);
+            {
+                lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+                lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+                uint32_t s2 = 23; lecnn_tensor_fill_random(&wf, 0.05f, &s2);
+                uint16_t* h = (uint16_t*)g->slots[wi].data;
+                int64_t n = lecnn_tensor_numel(&wf);
+                float* fd = wf.data;
+                for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(fd[i]);
+                lecnn_tensor_release(&wf);
+            }
+            int64_t bs[4] = {32, 1, 1, 1};
+            uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+            uint32_t o = lecnn_graph_add_slot(g);   /* dtype F32 (GEMM output) */
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = wi; nd.bias = bi; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 0; nd.groups = 1; nd.relu = 1;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: FP16 Vulkan unavailable\n"); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "FP16 1x1 conv CPU runs" : "FP16 1x1 conv Vulkan (coop GEMM) runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) fc = g; else fv = g;
+        }
+        if (fc && fv) {
+            double d = maxdiff(&fc->slots[fc->output_slot], &fv->slots[fv->output_slot]);
+            printf("  FP16 coop-GEMM CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-3, "Vulkan FP16 coop GEMM matches CPU oracle (<1e-3)");
+        }
+        if (fc) lecnn_graph_destroy(fc);
+        if (fv) lecnn_graph_destroy(fv);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);

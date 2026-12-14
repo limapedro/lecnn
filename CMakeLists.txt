@@ -47,7 +47,8 @@ if(LECNN_WITH_VULKAN)
       "elementwise/relu.comp:relu_comp_spv"
       "elementwise/add.comp:add_comp_spv"
       "elementwise/mul.comp:mul_comp_spv"
-      "elementwise/clamp.comp:clamp_comp_spv")
+      "elementwise/clamp.comp:clamp_comp_spv"
+      "elementwise/bias_add.comp:bias_add_comp_spv")
     set(GEN_HEADERS "")
     foreach(sd IN LISTS SHADER_DEFS)
       string(REPLACE ":" ";" parts "${sd}")
