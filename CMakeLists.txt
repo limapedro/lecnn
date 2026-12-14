@@ -45,7 +45,7 @@ if(LECNN_WITH_VULKAN)
       "gemm/gemm_coop_f16_tiled.comp:gemm_coop_f16_tiled_comp_spv"
       "gemm/gemm_coop_f16_tiled64.comp:gemm_coop_f16_tiled64_comp_spv"
       "gemm/gemm_coop_f16_tiled64k128.comp:gemm_coop_f16_tiled64k128_comp_spv"
-      "gemm/gemm_coop_f16_bn128.comp:gemm_coop_f16_bn128_comp_spv"
+      "gemm/gemm_coop_f16_bn128b.comp:gemm_coop_f16_bn128_comp_spv"
       "gemm/gemm_int4_coop_tiled64.comp:gemm_int4_coop_tiled64_comp_spv"
       "gemm/gemm_conv_f16_tiled64.comp:gemm_conv_f16_tiled64_comp_spv"
       "gemm/gemm_int4_conv_tiled64.comp:gemm_int4_conv_tiled64_comp_spv"

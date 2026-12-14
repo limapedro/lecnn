@@ -45,8 +45,15 @@ void main() {
     uint sm = (sub >> 1) * 32u;
     uint sn = (sub & 1u) * 64u;
 
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[8];
-    for (int i = 0; i < 8; i++) for (int j = 0; j < acc[i].length(); j++) acc[i][j] = 0.0;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a00;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a01;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a02;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a03;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a10;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a11;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a12;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a13;
+    for (int i = 0; i < a00.length(); i++) { a00[i]=0.0; a01[i]=0.0; a02[i]=0.0; a03[i]=0.0; a10[i]=0.0; a11[i]=0.0; a12[i]=0.0; a13[i]=0.0; }
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Af;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Bf;
 
@@ -65,28 +72,31 @@ void main() {
                 coopMatLoad(Af, As[cur], sm * 72u + kk, 72u, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(Bf, Bs[cur], kk * 136u + sn, 136u, gl_CooperativeMatrixLayoutRowMajor);
             }
-            acc[0] = coopMatMulAdd(Af, Bf, acc[0]);
+            a00 = coopMatMulAdd(Af, Bf, a00);
             coopMatLoad(Bf, Bs[cur], kk * 136u + sn + 16u, 136u, gl_CooperativeMatrixLayoutRowMajor);
-            acc[1] = coopMatMulAdd(Af, Bf, acc[1]);
+            a01 = coopMatMulAdd(Af, Bf, a01);
             coopMatLoad(Bf, Bs[cur], kk * 136u + sn + 32u, 136u, gl_CooperativeMatrixLayoutRowMajor);
-            acc[2] = coopMatMulAdd(Af, Bf, acc[2]);
+            a02 = coopMatMulAdd(Af, Bf, a02);
             coopMatLoad(Bf, Bs[cur], kk * 136u + sn + 48u, 136u, gl_CooperativeMatrixLayoutRowMajor);
-            acc[3] = coopMatMulAdd(Af, Bf, acc[3]);
+            a03 = coopMatMulAdd(Af, Bf, a03);
             coopMatLoad(Af, As[cur], (sm + 16u) * 72u + kk, 72u, gl_CooperativeMatrixLayoutRowMajor);
             coopMatLoad(Bf, Bs[cur], kk * 136u + sn, 136u, gl_CooperativeMatrixLayoutRowMajor);
-            acc[4] = coopMatMulAdd(Af, Bf, acc[4]);
+            a10 = coopMatMulAdd(Af, Bf, a10);
             coopMatLoad(Bf, Bs[cur], kk * 136u + sn + 16u, 136u, gl_CooperativeMatrixLayoutRowMajor);
-            acc[5] = coopMatMulAdd(Af, Bf, acc[5]);
+            a11 = coopMatMulAdd(Af, Bf, a11);
             coopMatLoad(Bf, Bs[cur], kk * 136u + sn + 32u, 136u, gl_CooperativeMatrixLayoutRowMajor);
-            acc[6] = coopMatMulAdd(Af, Bf, acc[6]);
+            a12 = coopMatMulAdd(Af, Bf, a12);
             coopMatLoad(Bf, Bs[cur], kk * 136u + sn + 48u, 136u, gl_CooperativeMatrixLayoutRowMajor);
-            acc[7] = coopMatMulAdd(Af, Bf, acc[7]);
+            a13 = coopMatMulAdd(Af, Bf, a13);
         }
         barrier();
     }
-    for (uint mi = 0; mi < 2u; mi++)
-        for (uint ni = 0; ni < 4u; ni++)
-            coopMatStore(acc[mi * 4u + ni], c_data,
-                         (m0 + sm + mi * 16u) * p.N + n0 + sn + ni * 16u, p.N,
-                         gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(a00, c_data, (m0 + sm) * p.N + n0 + sn, p.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(a01, c_data, (m0 + sm) * p.N + n0 + sn + 16u, p.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(a02, c_data, (m0 + sm) * p.N + n0 + sn + 32u, p.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(a03, c_data, (m0 + sm) * p.N + n0 + sn + 48u, p.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(a10, c_data, (m0 + sm + 16u) * p.N + n0 + sn, p.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(a11, c_data, (m0 + sm + 16u) * p.N + n0 + sn + 16u, p.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(a12, c_data, (m0 + sm + 16u) * p.N + n0 + sn + 32u, p.N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(a13, c_data, (m0 + sm + 16u) * p.N + n0 + sn + 48u, p.N, gl_CooperativeMatrixLayoutRowMajor);
 }
