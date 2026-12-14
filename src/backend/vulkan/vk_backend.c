@@ -17,6 +17,8 @@
 #include "gemm_conv_f16_tiled64_comp_spv.h"
 #include "gemm_int4_conv_tiled64_comp_spv.h"
 #include "gemm_int8_conv_tiled64_comp_spv.h"
+#include "gemm_conv_f16_w32_comp_spv.h"
+#include "gemm_int4_conv_w32_comp_spv.h"
 #include "sgemm_conv_tiled64_comp_spv.h"
 #include "dequant_i32_comp_spv.h"
 #include "pixelshuffle_comp_spv.h"
@@ -50,8 +52,10 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_int4, pipe_conv_gemm_int8, pipe_sgemm, pipe_gradw, pipe_gradx, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_sgemm, pipe_gradw, pipe_gradx, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
     int has_coop_matrix;
+    int has_subgroup_size_control;
+    int force_wave32_ok; /* driver allows requiredSubgroupSize=32 for compute */
     uint32_t subgroup_size;
     VkQueryPool time_pool;
     float timestamp_period_ns;
@@ -473,18 +477,24 @@ static lecnn_status dispatch(vk_ctx* c, VkPipeline pipe, vk_buffer* b0, vk_buffe
     return st;
 }
 VkDescriptorSetLayout g_set_layout = VK_NULL_HANDLE;
-static VkPipeline make_pipeline(vk_ctx* c, const uint32_t* spv, size_t words) {
+static VkPipeline make_pipeline_ss(vk_ctx* c, const uint32_t* spv, size_t words, uint32_t required_subgroup_size) {
     VkShaderModuleCreateInfo sci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     sci.codeSize = words * 4; sci.pCode = spv;
     VkShaderModule mod; if (vkCreateShaderModule(c->device, &sci, NULL, &mod) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkPipelineShaderStageCreateInfo stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
     stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; stage.module = mod; stage.pName = "main";
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT req = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT };
+    req.requiredSubgroupSize = required_subgroup_size;
+    if (required_subgroup_size) stage.pNext = &req;
     VkComputePipelineCreateInfo pci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     pci.stage = stage; pci.layout = c->layout; pci.basePipelineHandle = VK_NULL_HANDLE;
     VkPipeline pipe;
     VkResult r = vkCreateComputePipelines(c->device, c->pipe_cache, 1, &pci, NULL, &pipe);
     vkDestroyShaderModule(c->device, mod, NULL);
     return r == VK_SUCCESS ? pipe : VK_NULL_HANDLE;
+}
+static VkPipeline make_pipeline(vk_ctx* c, const uint32_t* spv, size_t words) {
+    return make_pipeline_ss(c, spv, words, 0);
 }
 typedef struct { uint32_t n, cin, h, w, cout, kh, kw, sh, sw; int32_t ph, pw; uint32_t relu; uint32_t groups; uint32_t ocb; } conv_push_t;
 typedef struct { uint32_t n, cin, h, w, r, cout; } ps_push_t;
@@ -569,13 +579,16 @@ lecnn_status vk_dispatch_conv_gemm_f16(vk_ctx* c, vk_buffer* in, vk_buffer* w, v
                                        uint32_t cin, uint32_t hin, uint32_t win,
                                        uint32_t cout, uint32_t kh, uint32_t kw,
                                        int32_t ph, int32_t pw) {
-    if (!c->pipe_conv_gemm_f16 || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
     uint32_t hout = hin + 2u * (uint32_t)ph - kh + 1;
     uint32_t wout = win + 2u * (uint32_t)pw - kw + 1;
     uint32_t ktot = cin * kh * kw;
     uint32_t hwout = hout * wout;
     if ((cout % 64) || (hwout % 64) || (ktot % 16)) return LECNN_ERR_UNSUPPORTED;
     conv_gemm_push_t p = { cout, hwout, ktot, cin, hin, win, hout, wout, kh, kw, ph, pw };
+    if (c->force_wave32_ok && c->pipe_conv_gemm_f16_w32)
+        return dispatch(c, c->pipe_conv_gemm_f16_w32, w, in, NULL, out, NULL, &p, sizeof(p),
+                        (cout / 64), (hwout / 64), 1);
+    if (!c->pipe_conv_gemm_f16 || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
     return dispatch(c, c->pipe_conv_gemm_f16, w, in, NULL, out, NULL, &p, sizeof(p),
                     (cout / 64), (hwout / 64), 1);
 }
@@ -583,13 +596,16 @@ lecnn_status vk_dispatch_conv_gemm_int4(vk_ctx* c, vk_buffer* packedW, vk_buffer
                                         uint32_t cin, uint32_t hin, uint32_t win,
                                         uint32_t cout, uint32_t kh, uint32_t kw,
                                         int32_t ph, int32_t pw) {
-    if (!c->pipe_conv_gemm_int4 || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
     uint32_t hout = hin + 2u * (uint32_t)ph - kh + 1;
     uint32_t wout = win + 2u * (uint32_t)pw - kw + 1;
     uint32_t ktot = cin * kh * kw;
     uint32_t hwout = hout * wout;
     if ((cout % 64) || (hwout % 64) || (ktot % 16)) return LECNN_ERR_UNSUPPORTED;
     conv_gemm_push_t p = { cout, hwout, ktot, cin, hin, win, hout, wout, kh, kw, ph, pw };
+    if (c->force_wave32_ok && c->pipe_conv_gemm_int4_w32)
+        return dispatch(c, c->pipe_conv_gemm_int4_w32, packedW, act, NULL, outI32, NULL, &p, sizeof(p),
+                        (cout / 64), (hwout / 64), 1);
+    if (!c->pipe_conv_gemm_int4 || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
     return dispatch(c, c->pipe_conv_gemm_int4, packedW, act, NULL, outI32, NULL, &p, sizeof(p),
                     (cout / 64), (hwout / 64), 1);
 }
@@ -660,6 +676,8 @@ lecnn_status vk_dispatch_gemm_coop_f16(vk_ctx* c, vk_buffer* A, vk_buffer* B, vk
                                        uint32_t M, uint32_t N, uint32_t K) {
     if (!vk_has_coop_matrix(c) || (M % 16) || (N % 16) || (K % 16)) return LECNN_ERR_UNSUPPORTED;
     gemm_push_t p = { M, N, K };
+    if (c->force_wave32_ok && c->pipe_gemm_coop_tiled && M % 64 == 0 && N % 64 == 0 && K % 32 == 0)
+        return dispatch(c, c->pipe_gemm_coop_tiled, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 64), 1);
     if (c->subgroup_size >= 64 && c->pipe_gemm_tile128 && M % 128 == 0 && N % 128 == 0 && K % 64 == 0)
         return dispatch(c, c->pipe_gemm_tile128, A, B, NULL, C, NULL, &p, sizeof(p), (M / 128), (N / 128), 1);
     if (c->subgroup_size >= 64 && c->pipe_gemm_bn128 && M % 64 == 0 && N % 128 == 0 && K % 64 == 0)
@@ -757,12 +775,18 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     uint32_t next = 0; vkEnumerateDeviceExtensionProperties(chosen, NULL, &next, NULL);
     VkExtensionProperties* exts = (VkExtensionProperties*)malloc(next * sizeof(VkExtensionProperties));
     vkEnumerateDeviceExtensionProperties(chosen, NULL, &next, exts);
-    int has_coop = 0, has_coop2 = 0;
+    int has_coop = 0, has_coop2 = 0, has_sgsize = 0, has_maint1 = 0, has_intdot = 0;
     for (uint32_t i = 0; i < next; i++) {
         if (!strcmp(exts[i].extensionName, "VK_KHR_cooperative_matrix")) has_coop = 1;
         if (!strcmp(exts[i].extensionName, "VK_NV_cooperative_matrix2")) has_coop2 = 1;
+        if (!strcmp(exts[i].extensionName, "VK_EXT_subgroup_size_control")) has_sgsize = 1;
+        if (!strcmp(exts[i].extensionName, "VK_EXT_cooperative_matrix_maintenance1")) has_maint1 = 1;
+        if (!strcmp(exts[i].extensionName, "VK_KHR_shader_integer_dot_product")) has_intdot = 1;
     }
     free(exts);
+    fprintf(stderr, "[lecnn-vk] ext: subgroup_size_control=%d coop_maint1=%d int_dot_product=%d\n",
+            has_sgsize, has_maint1, has_intdot);
+    c->has_subgroup_size_control = has_sgsize;
     fprintf(stderr, "[lecnn-vk] %s: shaderFloat16=%d shaderInt8=%d cooperative_matrix=%d coop_matrix2=%d\n",
             props.deviceName, has_fp16, has_int8, has_coop, has_coop2);
     /* Query supported cooperative-matrix shapes (M,N,K, component types, subgroup). */
@@ -784,21 +808,43 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
             free(mp);
         }
     }
+    /* subgroup-size-control: can we force wave32 (native RDNA wave) pipelines? */
+    if (has_sgsize) {
+        VkPhysicalDeviceSubgroupSizeControlPropertiesEXT sgprops = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT };
+        VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        props2.pNext = &sgprops;
+        vkGetPhysicalDeviceProperties2(chosen, &props2);
+        fprintf(stderr, "[lecnn-vk] subgroup_size_control: min=%u max=%u stages=0x%x\n",
+                sgprops.minSubgroupSize, sgprops.maxSubgroupSize, sgprops.requiredSubgroupSizeStages);
+        if (sgprops.minSubgroupSize <= 32 && sgprops.maxSubgroupSize >= 32 &&
+            (sgprops.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT))
+            c->force_wave32_ok = 1;
+    }
     VkPhysicalDeviceShaderFloat16Int8FeaturesKHR enable16 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
     enable16.shaderFloat16 = has_fp16 ? VK_TRUE : VK_FALSE;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR enablecoop = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
     enablecoop.cooperativeMatrix = has_coop ? VK_TRUE : VK_FALSE;
-    const char* dev_exts[1] = { "VK_KHR_cooperative_matrix" };
+    VkPhysicalDevice16BitStorageFeatures enable16bit = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
+    enable16bit.storageBuffer16BitAccess = (has_fp16 && has_16bit_storage) ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceSubgroupSizeControlFeaturesEXT enabless = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT };
+    enabless.subgroupSizeControl = has_sgsize ? VK_TRUE : VK_FALSE;
+    const char* dev_exts[2];
+    uint32_t n_ext = 0;
+    if (has_coop) dev_exts[n_ext++] = "VK_KHR_cooperative_matrix";
+    if (has_sgsize) dev_exts[n_ext++] = "VK_EXT_subgroup_size_control";
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
     qci.queueFamilyIndex = qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
-    VkPhysicalDevice16BitStorageFeatures enable16bit = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
-    enable16bit.storageBuffer16BitAccess = (has_fp16 && has_16bit_storage) ? VK_TRUE : VK_FALSE;
-    if (has_fp16 && has_coop) { enablecoop.pNext = &enable16bit; enable16.pNext = &enablecoop; dci.pNext = &enable16; }
-    else if (has_fp16) { enable16.pNext = &enable16bit; dci.pNext = &enable16; }
-    else if (has_coop) dci.pNext = &enablecoop;
-    if (has_coop) { dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = has_coop ? dev_exts : NULL; }
+    {
+        void* chain = NULL;
+        if (has_sgsize) { enabless.pNext = NULL; chain = &enabless; }
+        if (has_fp16 && has_16bit_storage) { enable16bit.pNext = chain; chain = &enable16bit; }
+        if (has_coop) { enablecoop.pNext = chain; chain = &enablecoop; }
+        if (has_fp16) { enable16.pNext = chain; chain = &enable16; }
+        dci.pNext = chain;
+    }
+    dci.enabledExtensionCount = n_ext; dci.ppEnabledExtensionNames = dev_exts;
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
     VkResult dr = vkCreateDevice(chosen, &dci, NULL, &c->device);
     if (dr != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkCreateDevice failed: %d\n", (int)dr); vkDestroyInstance(c->instance, NULL); free(c); return NULL; }
@@ -835,7 +881,8 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     c->has_coop_matrix = has_coop;
     if (has_coop) {
         c->pipe_gemm_coop = make_pipeline(c, gemm_coop_f16_comp_spv, sizeof(gemm_coop_f16_comp_spv) / 4);
-        c->pipe_gemm_coop_tiled = make_pipeline(c, gemm_coop_f16_tiled_comp_spv, sizeof(gemm_coop_f16_tiled_comp_spv) / 4);
+        c->pipe_gemm_coop_tiled = make_pipeline_ss(c, gemm_coop_f16_tiled_comp_spv, sizeof(gemm_coop_f16_tiled_comp_spv) / 4,
+                                               c->force_wave32_ok ? 32 : 0);
         c->pipe_gemm_coop_tiled64 = make_pipeline(c, gemm_coop_f16_tiled64_comp_spv, sizeof(gemm_coop_f16_tiled64_comp_spv) / 4);
         c->pipe_gemm_coop_k128 = make_pipeline(c, gemm_coop_f16_tiled64k128_comp_spv, sizeof(gemm_coop_f16_tiled64k128_comp_spv) / 4);
         c->pipe_gemm_bn128 = make_pipeline(c, gemm_coop_f16_bn128_comp_spv, sizeof(gemm_coop_f16_bn128_comp_spv) / 4);
@@ -849,6 +896,8 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     c->pipe_bias = make_pipeline(c, bias_add_comp_spv, sizeof(bias_add_comp_spv) / 4);
     if (has_coop) c->pipe_gemm_int4 = make_pipeline(c, gemm_int4_coop_tiled64_comp_spv, sizeof(gemm_int4_coop_tiled64_comp_spv) / 4);
     if (has_coop && has_fp16) c->pipe_conv_gemm_f16 = make_pipeline(c, gemm_conv_f16_tiled64_comp_spv, sizeof(gemm_conv_f16_tiled64_comp_spv) / 4);
+    if (has_coop && has_fp16 && c->force_wave32_ok) c->pipe_conv_gemm_f16_w32 = make_pipeline_ss(c, gemm_conv_f16_w32_comp_spv, sizeof(gemm_conv_f16_w32_comp_spv) / 4, 32);
+    if (has_coop && c->force_wave32_ok) c->pipe_conv_gemm_int4_w32 = make_pipeline_ss(c, gemm_int4_conv_w32_comp_spv, sizeof(gemm_int4_conv_w32_comp_spv) / 4, 32);
     if (has_coop) c->pipe_conv_gemm_int4 = make_pipeline(c, gemm_int4_conv_tiled64_comp_spv, sizeof(gemm_int4_conv_tiled64_comp_spv) / 4);
     if (has_coop) c->pipe_conv_gemm_int8 = make_pipeline(c, gemm_int8_conv_tiled64_comp_spv, sizeof(gemm_int8_conv_tiled64_comp_spv) / 4);
     if (has_coop && has_fp16) {
@@ -902,6 +951,8 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_bias) vkDestroyPipeline(c->device, c->pipe_bias, NULL);
     if (c->pipe_gemm_int4) vkDestroyPipeline(c->device, c->pipe_gemm_int4, NULL);
     if (c->pipe_conv_gemm_f16) vkDestroyPipeline(c->device, c->pipe_conv_gemm_f16, NULL);
+    if (c->pipe_conv_gemm_f16_w32) vkDestroyPipeline(c->device, c->pipe_conv_gemm_f16_w32, NULL);
+    if (c->pipe_conv_gemm_int4_w32) vkDestroyPipeline(c->device, c->pipe_conv_gemm_int4_w32, NULL);
     if (c->pipe_conv_gemm_int4) vkDestroyPipeline(c->device, c->pipe_conv_gemm_int4, NULL);
     if (c->pipe_conv_gemm_int8) vkDestroyPipeline(c->device, c->pipe_conv_gemm_int8, NULL);
     if (c->pipe_gradw) vkDestroyPipeline(c->device, c->pipe_gradw, NULL);
