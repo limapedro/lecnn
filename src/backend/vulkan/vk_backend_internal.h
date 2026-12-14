@@ -74,13 +74,6 @@ lecnn_status vk_dispatch_convert_f32_to_f16(vk_ctx* ctx, vk_buffer* in, vk_buffe
 lecnn_status vk_dispatch_convert_f16_to_f32(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count);
 /* INT4xINT8 coop GEMM (Wave64/subgroup64 only): packedW = int4 nibbles 8/word,
  * act = int8 [K,N], out = int32 scratch [M,N]. Then dequant_i32 epilogue. */
-lecnn_status vk_dispatch_gemm_int4_coop(vk_ctx* ctx, vk_buffer* packedW, vk_buffer* act,
-                                        vk_buffer* outI32, uint32_t M, uint32_t N, uint32_t K);
-/* INT4 implicit-GEMM conv: packedW int4 [cout,Ktot], act int8 [cin,H,W] -> int32 scratch. */
-lecnn_status vk_dispatch_conv_gemm_int4(vk_ctx* ctx, vk_buffer* packedW, vk_buffer* act, vk_buffer* outI32,
-                                        uint32_t cin, uint32_t hin, uint32_t win,
-                                        uint32_t cout, uint32_t kh, uint32_t kw,
-                                        int32_t ph, int32_t pw);
 /* INT8 implicit-GEMM conv: W int8 [cout,Ktot], act int8 [cin,H,W] -> int32 scratch. */
 lecnn_status vk_dispatch_conv_gemm_int8(vk_ctx* ctx, vk_buffer* w, vk_buffer* act, vk_buffer* outI32,
                                         uint32_t cin, uint32_t hin, uint32_t win,
@@ -108,7 +101,3 @@ lecnn_status vk_dispatch_conv_gemm_f16_fused(vk_ctx* ctx, vk_buffer* in, vk_buff
                                              vk_buffer* out, uint32_t cin, uint32_t hin, uint32_t win,
                                              uint32_t cout, uint32_t kh, uint32_t kw,
                                              int32_t ph, int32_t pw, uint32_t relu);
-lecnn_status vk_dispatch_conv_gemm_f16(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* out,
-                                       uint32_t cin, uint32_t hin, uint32_t win,
-                                       uint32_t cout, uint32_t kh, uint32_t kw,
-                                       int32_t ph, int32_t pw);

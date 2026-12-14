@@ -576,12 +576,6 @@ lecnn_status vk_dispatch_conv_int4(vk_ctx* c, vk_buffer* in, vk_buffer* wpacked,
 typedef struct { uint32_t M, N, K; } gemm_push_t;
 int vk_has_coop_matrix(vk_ctx* c) { return c && c->has_coop_matrix && c->pipe_gemm_coop != VK_NULL_HANDLE; }
 int vk_subgroup_size(vk_ctx* c) { return c ? (int)c->subgroup_size : 0; }
-lecnn_status vk_dispatch_gemm_int4_coop(vk_ctx* c, vk_buffer* packedW, vk_buffer* act, vk_buffer* outI32,
-                                        uint32_t M, uint32_t N, uint32_t K) {
-    if (!c->pipe_gemm_int4 || c->subgroup_size != 64 || (M % 64) || (N % 64) || (K % 64)) return LECNN_ERR_UNSUPPORTED;
-    gemm_push_t p = { M, N, K };
-    return dispatch(c, c->pipe_gemm_int4, packedW, act, NULL, outI32, NULL, &p, sizeof(p), (M / 64), (N / 64), 1);
-}
 typedef struct { conv_gemm_push_t g; uint32_t relu; } conv_gemm_relu_push_t;
 lecnn_status vk_dispatch_conv_gemm_f16_fused(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* bias,
                                              vk_buffer* out, uint32_t cin, uint32_t hin, uint32_t win,
@@ -598,40 +592,6 @@ lecnn_status vk_dispatch_conv_gemm_f16_fused(vk_ctx* c, vk_buffer* in, vk_buffer
                         (cout / 64), (hwout / 64), 1);
     if (!c->pipe_conv_gemm_f16 || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
     return dispatch(c, c->pipe_conv_gemm_f16, w, in, bias, out, NULL, &p, sizeof(p),
-                    (cout / 64), (hwout / 64), 1);
-}
-lecnn_status vk_dispatch_conv_gemm_f16(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* out,
-                                       uint32_t cin, uint32_t hin, uint32_t win,
-                                       uint32_t cout, uint32_t kh, uint32_t kw,
-                                       int32_t ph, int32_t pw) {
-    uint32_t hout = hin + 2u * (uint32_t)ph - kh + 1;
-    uint32_t wout = win + 2u * (uint32_t)pw - kw + 1;
-    uint32_t ktot = cin * kh * kw;
-    uint32_t hwout = hout * wout;
-    if ((cout % 64) || (hwout % 64) || (ktot % 16)) return LECNN_ERR_UNSUPPORTED;
-    conv_gemm_push_t p = { cout, hwout, ktot, cin, hin, win, hout, wout, kh, kw, ph, pw };
-    if (c->force_wave32_ok && c->pipe_conv_gemm_f16_w32)
-        return dispatch(c, c->pipe_conv_gemm_f16_w32, w, in, NULL, out, NULL, &p, sizeof(p),
-                        (cout / 64), (hwout / 64), 1);
-    if (!c->pipe_conv_gemm_f16 || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
-    return dispatch(c, c->pipe_conv_gemm_f16, w, in, NULL, out, NULL, &p, sizeof(p),
-                    (cout / 64), (hwout / 64), 1);
-}
-lecnn_status vk_dispatch_conv_gemm_int4(vk_ctx* c, vk_buffer* packedW, vk_buffer* act, vk_buffer* outI32,
-                                        uint32_t cin, uint32_t hin, uint32_t win,
-                                        uint32_t cout, uint32_t kh, uint32_t kw,
-                                        int32_t ph, int32_t pw) {
-    uint32_t hout = hin + 2u * (uint32_t)ph - kh + 1;
-    uint32_t wout = win + 2u * (uint32_t)pw - kw + 1;
-    uint32_t ktot = cin * kh * kw;
-    uint32_t hwout = hout * wout;
-    if ((cout % 64) || (hwout % 64) || (ktot % 16)) return LECNN_ERR_UNSUPPORTED;
-    conv_gemm_push_t p = { cout, hwout, ktot, cin, hin, win, hout, wout, kh, kw, ph, pw };
-    if (c->force_wave32_ok && c->pipe_conv_gemm_int4_w32)
-        return dispatch(c, c->pipe_conv_gemm_int4_w32, packedW, act, NULL, outI32, NULL, &p, sizeof(p),
-                        (cout / 64), (hwout / 64), 1);
-    if (!c->pipe_conv_gemm_int4 || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
-    return dispatch(c, c->pipe_conv_gemm_int4, packedW, act, NULL, outI32, NULL, &p, sizeof(p),
                     (cout / 64), (hwout / 64), 1);
 }
 lecnn_status vk_dispatch_gradw_gemm_f16(vk_ctx* c, vk_buffer* gout, vk_buffer* x, vk_buffer* gw,
