@@ -1,0 +1,90 @@
+#version 450
+/* FP32 implicit-GEMM convolution, register-blocked SGEMM style.
+ * Block tile 64x64 (cout x pixels), BK=16, 256 threads (16x16) each computing
+ * a 4x4 register tile. B tile is gathered im2col-style into LDS with
+ * zero-fill outside borders. Stride 1. Bias applied in epilogue from the
+ * shared bias buffer by the owning threads.
+ * Requires cout%64==0, HWout%64==0, ktot%16==0. */
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { float w_data[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x_data[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float b_data[]; };
+layout(set = 0, binding = 3) buffer CBuf { float c_data[]; };
+layout(push_constant) uniform Push {
+    uint cout, hwout, ktot;
+    uint cin, hin, win, hout, wout;
+    uint kh, kw;
+    int pad_h, pad_w;
+    uint relu;
+} p;
+
+/* padded strides: 20 and 68 floats (bank-conflict spreading) */
+shared float As[64 * 20];
+shared float Bs[16 * 68];
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x; /* 0..255 */
+    uint tx = gl_LocalInvocationID.x * 4u;   /* col base within tile */
+    uint ty = gl_LocalInvocationID.y * 4u;   /* row base within tile */
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint n0 = gl_WorkGroupID.y * 64u;
+
+    float acc[4][4];
+    for (uint i = 0; i < 4u; i++) for (uint j = 0; j < 4u; j++) acc[i][j] = 0.0;
+
+    uint nsteps = (p.ktot + 15u) >> 4;
+    for (uint step = 0; step < nsteps; step++) {
+        uint k0 = step * 16u;
+        /* A tile [64][16] */
+        for (uint idx = tid; idx < 1024u; idx += 256u) {
+            uint m = idx >> 4;
+            uint k = idx & 15u;
+            As[m * 20u + k] = (k0 + k < p.ktot) ? w_data[(m0 + m) * p.ktot + k0 + k] : 0.0;
+        }
+        /* B tile [16][64] gathered */
+        for (uint idx = tid; idx < 1024u; idx += 256u) {
+            uint kk = idx >> 6;
+            uint nn = idx & 63u;
+            uint kg = k0 + kk;
+            float v = 0.0;
+            if (kg < p.ktot) {
+                uint ic = kg / (p.kh * p.kw);
+                uint s = kg - ic * p.kh * p.kw;
+                uint ky = s / p.kw;
+                uint kx = s - ky * p.kw;
+                uint pix = n0 + nn;
+                uint oy = pix / p.wout;
+                uint ox = pix - oy * p.wout;
+                int iy = int(oy) - p.pad_h + int(ky);
+                int ix = int(ox) - p.pad_w + int(kx);
+                if (iy >= 0 && ix >= 0 && iy < int(p.hin) && ix < int(p.win))
+                    v = x_data[(ic * p.hin + uint(iy)) * p.win + uint(ix)];
+            }
+            Bs[kk * 68u + nn] = v;
+        }
+        barrier();
+        for (uint kk = 0; kk < 16u; kk++) {
+            float a0 = As[ty * 20u + kk];
+            float a1 = As[(ty + 1u) * 20u + kk];
+            float a2 = As[(ty + 2u) * 20u + kk];
+            float a3 = As[(ty + 3u) * 20u + kk];
+            float b0 = Bs[kk * 68u + tx];
+            float b1 = Bs[kk * 68u + tx + 1u];
+            float b2 = Bs[kk * 68u + tx + 2u];
+            float b3 = Bs[kk * 68u + tx + 3u];
+            acc[0][0] += a0 * b0; acc[0][1] += a0 * b1; acc[0][2] += a0 * b2; acc[0][3] += a0 * b3;
+            acc[1][0] += a1 * b0; acc[1][1] += a1 * b1; acc[1][2] += a1 * b2; acc[1][3] += a1 * b3;
+            acc[2][0] += a2 * b0; acc[2][1] += a2 * b1; acc[2][2] += a2 * b2; acc[2][3] += a2 * b3;
+            acc[3][0] += a3 * b0; acc[3][1] += a3 * b1; acc[3][2] += a3 * b2; acc[3][3] += a3 * b3;
+        }
+        barrier();
+    }
+    for (uint i = 0; i < 4u; i++) {
+        float bias = b_data[m0 + ty + i];
+        for (uint j = 0; j < 4u; j++) {
+            float v = acc[i][j] + bias;
+            if (p.relu != 0u && v < 0.0) v = 0.0;
+            c_data[(m0 + ty + i) * p.hwout + n0 + tx + j] = v;
+        }
+    }
+}
