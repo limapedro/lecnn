@@ -71,7 +71,14 @@ if(LECNN_WITH_VULKAN)
       "elementwise/add.comp:add_comp_spv"
       "elementwise/mul.comp:mul_comp_spv"
       "elementwise/clamp.comp:clamp_comp_spv"
-      "elementwise/bias_add.comp:bias_add_comp_spv")
+      "elementwise/bias_add.comp:bias_add_comp_spv"
+      "elementwise/act.comp:act_comp_spv"
+      "elementwise/pool.comp:pool_comp_spv"
+      "elementwise/softmax_ch.comp:softmax_ch_comp_spv"
+      "elementwise/channel_affine.comp:channel_affine_comp_spv"
+      "elementwise/resize.comp:resize_comp_spv"
+      "elementwise/transpose.comp:transpose_comp_spv"
+      "elementwise/linear.comp:linear_comp_spv")
     set(GEN_HEADERS "")
     foreach(sd IN LISTS SHADER_DEFS)
       string(REPLACE ":" ";" parts "${sd}")

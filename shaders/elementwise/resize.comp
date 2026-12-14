@@ -1,0 +1,35 @@
+#version 450
+/* Resize NCHW. mode 0 = nearest, 1 = bilinear (align_corners=false). */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { float in_data[]; };
+layout(set = 0, binding = 3) buffer Out { float out_data[]; };
+layout(push_constant) uniform Push {
+    uint cin, hin, win, hout, wout, mode;
+} p;
+uint clmpi(int v, uint hi) { return v < 0 ? 0u : (uint(v) >= hi ? hi - 1u : uint(v)); }
+void main() {
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    uint z = gl_GlobalInvocationID.z;
+    if (ox >= p.wout || oy >= p.hout) return;
+    uint c = z % p.cin;
+    uint n = z / p.cin;
+    uint base = (n * p.cin + c) * p.hin * p.win;
+    float v;
+    if (p.mode == 0u) {
+        uint iy = min(uint(float(oy) * float(p.hin) / float(p.hout)), p.hin - 1u);
+        uint ix = min(uint(float(ox) * float(p.win) / float(p.wout)), p.win - 1u);
+        v = in_data[base + iy * p.win + ix];
+    } else {
+        float fy = (float(oy) + 0.5) * float(p.hin) / float(p.hout) - 0.5;
+        float fx = (float(ox) + 0.5) * float(p.win) / float(p.wout) - 0.5;
+        int y0 = int(floor(fy)), x0 = int(floor(fx));
+        float wy = fy - float(y0), wx = fx - float(x0);
+        uint ya = clmpi(y0, p.hin), yb = clmpi(y0 + 1, p.hin);
+        uint xa = clmpi(x0, p.win), xb = clmpi(x0 + 1, p.win);
+        float v00 = in_data[base + ya * p.win + xa], v01 = in_data[base + ya * p.win + xb];
+        float v10 = in_data[base + yb * p.win + xa], v11 = in_data[base + yb * p.win + xb];
+        v = (v00 * (1.0 - wx) + v01 * wx) * (1.0 - wy) + (v10 * (1.0 - wx) + v11 * wx) * wy;
+    }
+    out_data[(n * p.cin + c) * p.hout * p.wout + oy * p.wout + ox] = v;
+}

@@ -10,7 +10,7 @@ lecnn_status lecnn_model_save(const lecnn_graph* graph, const char* path) {
     FILE* f = fopen(path, "wb"); if (!f) return LECNN_ERR_IO;
     lecnn_status st = LECNN_OK;
     char magic[4] = { 'L', 'E', 'C', 'N' };
-    uint32_t version = 4, sc = graph->slot_count, nc = graph->node_count;
+    uint32_t version = 5, sc = graph->slot_count, nc = graph->node_count;
     st = wr(f, magic, 4); st |= wr(f, &version, 4); st |= wr(f, &sc, 4); st |= wr(f, &nc, 4);
     st |= wr(f, &graph->input_slot, 4); st |= wr(f, &graph->output_slot, 4);
     for (uint32_t i = 0; i < sc && st == LECNN_OK; i++) {
@@ -35,7 +35,7 @@ lecnn_status lecnn_model_load(lecnn_graph** out, const char* path) {
     FILE* f = fopen(path, "rb"); if (!f) return LECNN_ERR_IO;
     char magic[4]; uint32_t version, sc, nc, in_slot, out_slot;
     if (rd(f, magic, 4) || memcmp(magic, "LECN", 4)) { fclose(f); return LECNN_ERR_INVALID_MODEL; }
-    if (rd(f, &version, 4) || version != 4) { fclose(f); return LECNN_ERR_INVALID_MODEL; }
+    if (rd(f, &version, 4) || version != 5) { fclose(f); return LECNN_ERR_INVALID_MODEL; }
     lecnn_graph* g = lecnn_graph_create(); if (!g) { fclose(f); return LECNN_ERR_OUT_OF_MEMORY; }
     if (rd(f, &sc, 4) || rd(f, &nc, 4) || rd(f, &in_slot, 4) || rd(f, &out_slot, 4)) { fclose(f); lecnn_graph_destroy(g); return LECNN_ERR_INVALID_MODEL; }
     g->input_slot = in_slot; g->output_slot = out_slot;

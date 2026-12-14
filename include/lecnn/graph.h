@@ -14,6 +14,21 @@ typedef enum lecnn_op {
     LECNN_OP_MUL = 5,
     LECNN_OP_CLAMP = 6,
     LECNN_OP_CONCAT = 7,
+    LECNN_OP_MAXPOOL2D = 8,
+    LECNN_OP_AVGPOOL2D = 9,
+    LECNN_OP_GLOBAL_AVGPOOL = 10, /* mean over H,W -> [N,C,1,1] */
+    LECNN_OP_SIGMOID = 11,
+    LECNN_OP_SILU = 12,
+    LECNN_OP_GELU = 13,           /* tanh approximation */
+    LECNN_OP_MISH = 14,
+    LECNN_OP_TANH = 15,
+    LECNN_OP_SOFTMAX_CH = 16,     /* softmax over channel axis (axis=1) */
+    LECNN_OP_CHANNEL_AFFINE = 17, /* y = x*weight[c] + bias[c] (folded BatchNorm) */
+    LECNN_OP_RESIZE = 18,         /* upscale=mode 0=nearest 1=bilinear; kernel_h/w = out H/W */
+    LECNN_OP_RESHAPE = 19,        /* output shape = stored output-slot shape */
+    LECNN_OP_LINEAR = 20,         /* weight [out,in] (2D slot), bias [out]; input [B,in] */
+    LECNN_OP_TRANSPOSE = 21,      /* upscale packs perm: p0 | p1<<2 | p2<<4 | p3<<6 (4D only) */
+    LECNN_OP_HARDSWISH = 22,
 } lecnn_op;
 
 typedef struct lecnn_node {
@@ -30,7 +45,9 @@ typedef struct lecnn_node {
     uint32_t relu;            /* fused activation for CONV2D */
     float    alpha;           /* LeakyReLU slope; Clamp min */
     float    beta;            /* Clamp max */
-    uint32_t upscale;         /* PixelShuffle factor */
+    uint32_t upscale;         /* PixelShuffle factor / Resize mode / Transpose packed perm */
+    uint32_t kernel_h;        /* MAXPOOL/AVGPOOL kernel height; RESIZE output height */
+    uint32_t kernel_w;        /* MAXPOOL/AVGPOOL kernel width;  RESIZE output width */
     uint32_t axis;            /* Concat axis (1 = channel, NCHW) */
 } lecnn_node;
 

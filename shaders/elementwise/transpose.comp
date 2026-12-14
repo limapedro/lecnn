@@ -1,0 +1,26 @@
+#version 450
+/* 4D transpose with packed perm (2 bits per dim). One thread per element. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { float in_data[]; };
+layout(set = 0, binding = 3) buffer Out { float out_data[]; };
+layout(push_constant) uniform Push {
+    uint count;
+    uint i0, i1, i2, i3;   /* input dims */
+    uint p0, p1, p2, p3;   /* perm: out dim d takes input dim p[d] */
+} p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.count) return;
+    uint idim[4] = {p.i0, p.i1, p.i2, p.i3};
+    uint perm[4] = {p.p0, p.p1, p.p2, p.p3};
+    uint odim[4];
+    for (int d = 0; d < 4; d++) odim[d] = idim[perm[d]];
+    uint rem = idx;
+    uint cidx[4];
+    for (int d = 3; d >= 0; d--) { cidx[d] = rem % odim[d]; rem /= odim[d]; }
+    uint istr[4]; istr[3] = 1u;
+    for (int d = 2; d >= 0; d--) istr[d] = istr[d + 1] * idim[d + 1];
+    uint src = 0;
+    for (int d = 0; d < 4; d++) src += cidx[d] * istr[perm[d]];
+    out_data[idx] = in_data[src];
+}

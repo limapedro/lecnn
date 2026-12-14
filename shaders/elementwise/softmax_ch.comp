@@ -1,0 +1,25 @@
+#version 450
+/* Softmax over channel axis: one thread per (n, spatial) position. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { float in_data[]; };
+layout(set = 0, binding = 3) buffer Out { float out_data[]; };
+layout(push_constant) uniform Push { uint count; uint cin; uint hw; } p; /* count = N*HW */
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    uint pos = i % p.hw;
+    uint n = i / p.hw;
+    float mx = -3.4e38;
+    for (uint c = 0; c < p.cin; c++) {
+        float v = in_data[(n * p.cin + c) * p.hw + pos];
+        if (v > mx) mx = v;
+    }
+    float sum = 0.0;
+    for (uint c = 0; c < p.cin; c++) {
+        float e = exp(in_data[(n * p.cin + c) * p.hw + pos] - mx);
+        out_data[(n * p.cin + c) * p.hw + pos] = e;
+        sum += e;
+    }
+    float inv = 1.0 / sum;
+    for (uint c = 0; c < p.cin; c++) out_data[(n * p.cin + c) * p.hw + pos] *= inv;
+}

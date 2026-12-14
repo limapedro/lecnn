@@ -18,6 +18,17 @@ lecnn_status lecnn_cpu_mul(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_t
 lecnn_status lecnn_cpu_clamp(const lecnn_tensor* in, lecnn_tensor* out, float lo, float hi);
 /* Concatenate along channel axis (axis=1, NCHW, requires matching N,H,W). */
 lecnn_status lecnn_cpu_concat(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out);
+/* Extended ops. mode for act: 0 sigmoid, 1 silu, 2 gelu(tanh), 3 mish, 4 tanh, 5 hardswish. */
+lecnn_status lecnn_cpu_act(const lecnn_tensor* in, lecnn_tensor* out, int mode);
+lecnn_status lecnn_cpu_pool2d(const lecnn_tensor* in, lecnn_tensor* out, uint32_t kh, uint32_t kw,
+                              uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, int is_max);
+lecnn_status lecnn_cpu_global_avgpool(const lecnn_tensor* in, lecnn_tensor* out);
+lecnn_status lecnn_cpu_softmax_ch(const lecnn_tensor* in, lecnn_tensor* out);
+lecnn_status lecnn_cpu_channel_affine(const lecnn_tensor* in, const float* scale, const float* shift, lecnn_tensor* out);
+lecnn_status lecnn_cpu_resize(const lecnn_tensor* in, lecnn_tensor* out, int bilinear); /* out shape preset */
+lecnn_status lecnn_cpu_reshape(const lecnn_tensor* in, lecnn_tensor* out);              /* out shape preset */
+lecnn_status lecnn_cpu_linear(const lecnn_tensor* in, const lecnn_tensor* w, const lecnn_tensor* b, lecnn_tensor* out);
+lecnn_status lecnn_cpu_transpose(const lecnn_tensor* in, lecnn_tensor* out, const int* perm);
 #ifdef __cplusplus
 }
 #endif

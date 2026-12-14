@@ -1106,6 +1106,125 @@ int main(void) {
         if (sc) lecnn_graph_destroy(sc);
         if (sv) lecnn_graph_destroy(sv);
     }
+    /* 27. Zoo ops chain: conv -> silu -> maxpool -> gelu -> avgpool -> mish ->
+       channel_affine -> resize(bilinear) -> transpose -> reshape -> linear ->
+       softmax-ish head. Exercises every new op CPU vs Vulkan end-to-end. */
+    {
+        lecnn_graph *zc = NULL, *zv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 4, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 201; lecnn_tensor_fill_random(&g->slots[in], 0.5f, &sd);
+            g->input_slot = in; g->slots[in].data[0] = 1.5f; /* exercise exp overflow-ish ranges mildly */
+            uint32_t cur, seed = 203;
+            lecnn_graph_add_conv(g, in, 4, 8, 3, 1, 0, &seed, &cur); /* 1x8x16x16 */
+            lecnn_node nd; uint32_t o;
+            memset(&nd, 0, sizeof(nd)); nd.input_count = 1; nd.weight = nd.bias = UINT32_MAX;
+            /* silu */ o = lecnn_graph_add_slot(g); nd.op = LECNN_OP_SILU; nd.inputs[0] = cur; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* maxpool 2x2 s2 */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_MAXPOOL2D; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.kernel_h = nd.kernel_w = 2; nd.stride_h = nd.stride_w = 2; lecnn_graph_add_node(g, &nd); cur = o;
+            /* gelu */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_GELU; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* avgpool 2x2 s2 pad1 */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_AVGPOOL2D; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.kernel_h = nd.kernel_w = 2; nd.stride_h = nd.stride_w = 2; nd.pad_h = nd.pad_w = 1; lecnn_graph_add_node(g, &nd); cur = o;
+            /* mish */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_MISH; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* sigmoid */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_SIGMOID; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* tanh */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_TANH; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* hardswish */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_HARDSWISH; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* channel_affine: scale/shift weight slots */
+            uint32_t ws = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){8,1,1,1});
+            uint32_t wb = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){8,1,1,1});
+            for (int k = 0; k < 8; k++) { g->slots[ws].data[k] = 0.5f + 0.1f * k; g->slots[wb].data[k] = -0.05f * k; }
+            g->slots[ws].flags |= LECNN_TENSOR_WEIGHT; g->slots[wb].flags |= LECNN_TENSOR_WEIGHT;
+            o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_CHANNEL_AFFINE; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = ws; nd.bias = wb; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* resize bilinear to 7x9 */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_RESIZE; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.kernel_h = 7; nd.kernel_w = 9; nd.upscale = 1; lecnn_graph_add_node(g, &nd); cur = o;
+            /* resize nearest to 5x5 */ o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_RESIZE; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.kernel_h = 5; nd.kernel_w = 5; nd.upscale = 0; lecnn_graph_add_node(g, &nd); cur = o;
+            /* transpose NCHW -> NHWC-packed perm 0,2,3,1 : upscale = 0 | 2<<2 | 3<<4 | 1<<6 */
+            o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_TRANSPOSE; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.upscale = 0u | (2u << 2) | (3u << 4) | (1u << 6); lecnn_graph_add_node(g, &nd); cur = o;
+            /* reshape to [1, 200] (1*5*5*8) — stored shape on output slot */
+            o = lecnn_graph_add_slot(g);
+            lecnn_tensor_create(&g->slots[o], LECNN_F32, 2, (int64_t[]){1, 200});
+            memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_RESHAPE; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* linear 200 -> 8 */
+            uint32_t lw = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){8, 200, 1, 1});
+            uint32_t lb = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){8, 1, 1, 1});
+            { uint32_t s2 = 211; lecnn_tensor_fill_random(&g->slots[lw], 0.1f, &s2); lecnn_tensor_fill_random(&g->slots[lb], 0.1f, &s2); }
+            g->slots[lw].flags |= LECNN_TENSOR_WEIGHT; g->slots[lb].flags |= LECNN_TENSOR_WEIGHT;
+            o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_LINEAR; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = lw; nd.bias = lb; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            /* reshape [1,8,1,1] then softmax_ch (trivial HW=1 case) */
+            o = lecnn_graph_add_slot(g); lecnn_tensor_create(&g->slots[o], LECNN_F32, 4, (int64_t[]){1, 8, 1, 1});
+            memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_RESHAPE; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; lecnn_graph_add_node(g, &nd); cur = o;
+            o = lecnn_graph_add_slot(g); memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_SOFTMAX_CH; nd.input_count = 1; nd.inputs[0] = cur; nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.axis = 1; lecnn_graph_add_node(g, &nd); cur = o;
+            /* global avg pool on a fresh branch shape not needed; final output = softmax */
+            g->output_slot = cur;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: zoo-ops Vulkan unavailable\n"); lecnn_graph_destroy(g); break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "zoo-ops chain CPU runs" : "zoo-ops chain Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) zc = g; else zv = g;
+        }
+        if (zc && zv) {
+            double d = maxdiff(&zc->slots[zc->output_slot], &zv->slots[zv->output_slot]);
+            printf("  zoo-ops CPU-vs-Vulkan max diff = %g (out shape %lldx%lldx%lldx%lld)\n", d,
+                   (long long)zv->slots[zv->output_slot].shape[0], (long long)zv->slots[zv->output_slot].shape[1],
+                   (long long)zv->slots[zv->output_slot].shape[2], (long long)zv->slots[zv->output_slot].shape[3]);
+            CHECK(d < 1e-3, "Vulkan zoo-ops chain matches CPU (<1e-3)");
+            /* softmax rows sum to 1 */
+            float ssum = 0; for (int k = 0; k < 8; k++) ssum += zv->slots[zv->output_slot].data[k];
+            CHECK(fabsf(ssum - 1.0f) < 1e-3, "softmax_ch output sums to 1");
+        }
+        if (zc) lecnn_graph_destroy(zc);
+        if (zv) lecnn_graph_destroy(zv);
+    }
+    /* 28. GlobalAvgPool + format-v5 save/load round-trip of a zoo graph */
+    {
+        lecnn_graph *pc = NULL, *pv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {2, 3, 4, 5};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 301; lecnn_tensor_fill_random(&g->slots[in], 0.7f, &sd);
+            g->input_slot = in;
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_GLOBAL_AVGPOOL; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = nd.bias = UINT32_MAX; nd.output = o;
+            lecnn_graph_add_node(g, &nd); g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: GAP Vulkan unavailable\n"); lecnn_graph_destroy(g); break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "GAP CPU runs" : "GAP Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) pc = g; else pv = g;
+        }
+        if (pc && pv) {
+            double d = maxdiff(&pc->slots[pc->output_slot], &pv->slots[pv->output_slot]);
+            printf("  GAP CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-4, "Vulkan GAP matches CPU (<1e-4)");
+            CHECK(lecnn_model_save(pc, "test_gap.lecnn") == LECNN_OK, "v5 model save");
+            lecnn_graph* gl = NULL;
+            CHECK(lecnn_model_load(&gl, "test_gap.lecnn") == LECNN_OK, "v5 model load");
+            if (gl) {
+                lecnn_tensor* lin = &gl->slots[gl->input_slot];
+                int64_t lsh[4] = {2, 3, 4, 5};
+                lecnn_tensor_resize(lin, 4, lsh);
+                uint32_t sd = 301; lecnn_tensor_fill_random(lin, 0.7f, &sd); /* same seed/data as pc */
+                lecnn_context* ctx = NULL; lecnn_context_create(&ctx, LECNN_BACKEND_CPU);
+                CHECK(lecnn_graph_execute(ctx, gl) == LECNN_OK, "v5 loaded GAP executes");
+                double d2 = maxdiff(&pc->slots[pc->output_slot], &gl->slots[gl->output_slot]);
+                CHECK(d2 < 1e-6, "v5 round-trip identical");
+                lecnn_context_destroy(ctx); lecnn_graph_destroy(gl);
+            }
+            remove("test_gap.lecnn");
+        }
+        if (pc) lecnn_graph_destroy(pc);
+        if (pv) lecnn_graph_destroy(pv);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);

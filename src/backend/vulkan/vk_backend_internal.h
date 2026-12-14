@@ -60,6 +60,19 @@ lecnn_status vk_dispatch_relu(vk_ctx* ctx, vk_buffer* buf, uint64_t count, float
 lecnn_status vk_dispatch_add(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count);
 lecnn_status vk_dispatch_mul(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count);
 lecnn_status vk_dispatch_clamp(vk_ctx* ctx, vk_buffer* buf, uint64_t count, float lo, float hi);
+lecnn_status vk_dispatch_act(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count, uint32_t mode);
+lecnn_status vk_dispatch_pool(vk_ctx* ctx, vk_buffer* in, vk_buffer* out,
+                             uint32_t cin, uint32_t hin, uint32_t win, uint32_t hout, uint32_t wout,
+                             uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, uint32_t n, uint32_t mode);
+lecnn_status vk_dispatch_softmax_ch(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint32_t cin, uint32_t hw, uint32_t n);
+lecnn_status vk_dispatch_channel_affine(vk_ctx* ctx, vk_buffer* in, vk_buffer* scale, vk_buffer* shift, vk_buffer* out,
+                                        uint64_t count, uint32_t cin, uint32_t hw);
+lecnn_status vk_dispatch_resize(vk_ctx* ctx, vk_buffer* in, vk_buffer* out,
+                                uint32_t cin, uint32_t hin, uint32_t win, uint32_t hout, uint32_t wout, uint32_t n, uint32_t mode);
+lecnn_status vk_dispatch_transpose(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count,
+                                   const uint32_t* idim, const uint32_t* perm);
+lecnn_status vk_dispatch_linear(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
+                                uint32_t bsz, uint32_t m, uint32_t k);
 lecnn_status vk_dispatch_bias_add(vk_ctx* ctx, vk_buffer* data, vk_buffer* bias, uint64_t count, uint32_t hw);
 /* GPU backward-conv pieces (FP16 activations/weights, F32 grads out). */
 lecnn_status vk_dispatch_gradw_gemm_f16(vk_ctx* ctx, vk_buffer* gout, vk_buffer* x, vk_buffer* gw,

@@ -1,0 +1,20 @@
+#version 450
+/* Elementwise activation. mode: 0 sigmoid, 1 silu, 2 gelu(tanh), 3 mish, 4 tanh, 5 hardswish. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { float in_data[]; };
+layout(set = 0, binding = 3) buffer Out { float out_data[]; };
+layout(push_constant) uniform Push { uint count; uint mode; } p;
+float f(uint mode, float x) {
+    if (mode == 0u) return 1.0 / (1.0 + exp(-x));
+    if (mode == 1u) return x / (1.0 + exp(-x));
+    if (mode == 2u) return 0.5 * x * (1.0 + tanh(0.79788456 * (x + 0.044715 * x * x * x)));
+    if (mode == 3u) return x * tanh(log(1.0 + exp(x)));
+    if (mode == 4u) return tanh(x);
+    float h = x < -3.0 ? 0.0 : (x > 3.0 ? 1.0 : x * (1.0 / 6.0) + 0.5); /* hardswish */
+    return x * h;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    out_data[i] = f(p.mode, in_data[i]);
+}

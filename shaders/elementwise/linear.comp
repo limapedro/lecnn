@@ -1,0 +1,19 @@
+#version 450
+/* FP32 GEMM for LINEAR heads: out[B,M] = in[B,K] * W^T + bias. One thread per output. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { float in_data[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w_data[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float b_data[]; };
+layout(set = 0, binding = 3) buffer Out { float out_data[]; };
+layout(push_constant) uniform Push { uint bsz, m, k; int has_bias; } p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.bsz * p.m) return;
+    uint row = idx / p.m;
+    uint col = idx % p.m;
+    float acc = p.has_bias != 0 ? b_data[col] : 0.0;
+    uint woff = col * p.k;
+    uint xoff = row * p.k;
+    for (uint kk = 0; kk < p.k; kk++) acc += in_data[xoff + kk] * w_data[woff + kk];
+    out_data[idx] = acc;
+}

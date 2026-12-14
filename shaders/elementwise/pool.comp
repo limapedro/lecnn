@@ -1,0 +1,36 @@
+#version 450
+/* Pooling. mode: 0 max, 1 avg (count_include_pad=0), 2 global-avg (kh=h, kw=w, stride 1). */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { float in_data[]; };
+layout(set = 0, binding = 3) buffer Out { float out_data[]; };
+layout(push_constant) uniform Push {
+    uint cin, hin, win, hout, wout, kh, kw, sh, sw;
+    int pad_h, pad_w;
+    uint mode;
+} p;
+void main() {
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    uint z = gl_GlobalInvocationID.z;
+    if (ox >= p.wout || oy >= p.hout) return;
+    uint nc = z;
+    uint c = nc % p.cin;
+    uint n = nc / p.cin;
+    uint base = (n * p.cin + c) * p.hin * p.win;
+    float acc = p.mode == 0u ? -3.4e38 : 0.0;
+    float cnt = 0.0;
+    for (uint ky = 0; ky < p.kh; ky++) {
+        int iy = int(oy * p.sh + ky) - p.pad_h;
+        if (iy < 0 || uint(iy) >= p.hin) continue;
+        for (uint kx = 0; kx < p.kw; kx++) {
+            int ix = int(ox * p.sw + kx) - p.pad_w;
+            if (ix < 0 || uint(ix) >= p.win) continue;
+            float v = in_data[base + uint(iy) * p.win + uint(ix)];
+            if (p.mode == 0u) { if (v > acc) acc = v; }
+            else { acc += v; cnt += 1.0; }
+        }
+    }
+    if (p.mode == 1u) acc = cnt > 0.0 ? acc / cnt : 0.0;
+    if (p.mode == 2u) acc = acc / float(p.hin * p.win);
+    out_data[(n * p.cin + c) * p.hout * p.wout + oy * p.wout + ox] = acc;
+}
