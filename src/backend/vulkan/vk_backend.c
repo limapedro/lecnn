@@ -102,7 +102,7 @@ static vk_buffer* buffer_create(vk_ctx* c, size_t bytes) {
     return b;
 }
 static void buffer_destroy(vk_ctx* c, vk_buffer* b);
-#define LECNN_POOL_RETIRE_BYTES (1u * 1024u * 1024u)
+#define LECNN_POOL_RETIRE_BYTES (256u * 1024u * 1024u)
 static void pool_trim_large_free(vk_ctx* c) {
     vk_buffer* b = c->all;
     while (b) {
@@ -114,8 +114,9 @@ static void pool_trim_large_free(vk_ctx* c) {
 vk_buffer* vk_buffer_acquire(vk_ctx* c, size_t bytes) {
     /* Exact-size reuse only: best-fit (size >= requested) was tried and
        corrupted results (oversized buffers alias descriptor ranges across
-       batched dispatches). Buffers >1MB are retired on release and destroyed
-       at batch end (see vk_buffer_release), bounding retained pool memory. */
+       batched dispatches). Buffers >256MB are retired on release and destroyed
+       at batch end (see vk_buffer_release), bounding retained pool memory
+       while keeping common activation sizes cached across executes. */
     for (vk_buffer* b = c->all; b; b = b->next_free)
         if (!b->in_use && b->size == bytes) { b->in_use = 1; return b; }
     vk_buffer* nb = buffer_create(c, bytes);
