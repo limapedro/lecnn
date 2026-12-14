@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <time.h>
 /* Single-conv benchmark: 1x64x128x128 <- 3x3 conv (dense + depthwise), CPU vs Vulkan.
  * Usage: lecnn_benchmark [--iters 20] */
 static lecnn_status run_once(lecnn_backend_kind be, int iters, double* avg_ms, int depthwise) {
@@ -114,6 +116,94 @@ static lecnn_status run_int4(lecnn_backend_kind be, int iters, double* avg_ms) {
     lecnn_graph_destroy(g);
     return st;
 }
+#ifdef LECNN_WITH_VULKAN
+#include "vk_backend_internal.h"
+static uint16_t f32_to_f16(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int exp = (int)((x >> 23) & 0xFF) - 112;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u); /* inf/nan */
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        uint32_t m = mant | 0x800000u;
+        int shift = 14 - exp;
+        uint32_t h = m >> shift;
+        if ((m >> (shift - 1)) & 1u) h++;
+        return (uint16_t)(sign | h);
+    }
+    uint32_t h = sign | ((uint32_t)exp << 10) | (mant >> 13);
+    if (mant & 0x1000u) h++;
+    return (uint16_t)h;
+}
+/* Cooperative-matrix FP16 GEMM prototype (internal Vulkan path):
+ * verify small case vs CPU, then time large shapes -> TFLOPS. */
+static void run_coop_gemm(void) {
+    char name[160] = {0};
+    vk_ctx* vk = vk_create_ctx(name, sizeof(name));
+    if (!vk) { printf("coop GEMM: no Vulkan context\n"); return; }
+    if (!vk_has_coop_matrix(vk)) { printf("coop GEMM: VK_KHR_cooperative_matrix pipeline unavailable\n"); vk_destroy_ctx(vk); return; }
+    /* correctness: 64^3 */
+    {
+        const int M = 64, N = 64, K = 64;
+        float *A = malloc((size_t)M * K * 4), *B = malloc((size_t)K * N * 4), *C = malloc((size_t)M * N * 4);
+        uint16_t *Ah = malloc((size_t)M * K * 2), *Bh = malloc((size_t)K * N * 2);
+        uint32_t seed = 5;
+        for (int i = 0; i < M * K; i++) { A[i] = ((rand() / (float)RAND_MAX) - 0.5f) * 0.2f; Ah[i] = f32_to_f16(A[i]); }
+        for (int i = 0; i < K * N; i++) { B[i] = ((rand() / (float)RAND_MAX) - 0.5f) * 0.2f; Bh[i] = f32_to_f16(B[i]); }
+        (void)seed;
+        vk_buffer* ba = vk_buffer_acquire(vk, (size_t)M * K * 2);
+        vk_buffer* bb = vk_buffer_acquire(vk, (size_t)K * N * 2);
+        vk_buffer* bc = vk_buffer_acquire(vk, (size_t)M * N * 4);
+        vk_upload(vk, ba, Ah, (size_t)M * K * 2);
+        vk_upload(vk, bb, Bh, (size_t)K * N * 2);
+        lecnn_status st = vk_dispatch_gemm_coop_f16(vk, ba, bb, bc, M, N, K);
+        if (st == LECNN_OK) {
+            vk_download(vk, bc, C, (size_t)M * N * 4);
+            double mx = 0;
+            for (int i = 0; i < M; i++) for (int j = 0; j < N; j++) {
+                double acc = 0; for (int k = 0; k < K; k++) acc += (double)A[i * K + k] * B[k * N + j];
+                double d = fabs(acc - C[i * N + j]); if (d > mx) mx = d;
+            }
+            printf("coop GEMM verify 64^3: max diff vs CPU = %g (fp16 inputs, loose tol)\n", mx);
+        } else printf("coop GEMM dispatch failed status %d\n", (int)st);
+        free(A); free(B); free(C); free(Ah); free(Bh);
+    }
+    /* timing: 2048^3 and 1x1-conv shape M=64,N=16384,K=64 */
+    const struct { uint32_t M, N, K; int iters; } shapes[] = {
+        { 2048, 2048, 2048, 5 }, { 64, 16384, 64, 20 }, { 256, 16384, 256, 10 }
+    };
+    for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
+        uint32_t M = shapes[s].M, N = shapes[s].N, K = shapes[s].K;
+        vk_buffer* ba = vk_buffer_acquire(vk, (size_t)M * K * 2);
+        vk_buffer* bb = vk_buffer_acquire(vk, (size_t)K * N * 2);
+        vk_buffer* bc = vk_buffer_acquire(vk, (size_t)M * N * 4);
+        if (!ba || !bb || !bc) { printf("coop GEMM alloc failed\n"); break; }
+        /* single-shot uploads of patterned data */
+        uint16_t* Ah = (uint16_t*)malloc((size_t)M * K * 2);
+        uint16_t* Bh = (uint16_t*)malloc((size_t)K * N * 2);
+        for (size_t i = 0; i < (size_t)M * K; i++) Ah[i] = f32_to_f16(0.01f);
+        for (size_t i = 0; i < (size_t)K * N; i++) Bh[i] = f32_to_f16(0.01f);
+        vk_upload(vk, ba, Ah, (size_t)M * K * 2);
+        vk_upload(vk, bb, Bh, (size_t)K * N * 2);
+        free(Ah); free(Bh);
+        double tot = 0;
+        for (int it = 0; it < shapes[s].iters; it++) {
+            struct timespec ts0, ts1;
+            timespec_get(&ts0, TIME_UTC);
+            lecnn_status st = vk_dispatch_gemm_coop_f16(vk, ba, bb, bc, M, N, K);
+            timespec_get(&ts1, TIME_UTC);
+            if (st != LECNN_OK) { printf("coop GEMM bench dispatch failed\n"); break; }
+            tot += (ts1.tv_sec - ts0.tv_sec) * 1e3 + (ts1.tv_nsec - ts0.tv_nsec) / 1e6;
+        }
+        double ms = tot / shapes[s].iters;
+        printf("coop GEMM FP16 M=%u N=%u K=%u: %.3f ms  %.2f TFLOPS (naive 1-tile/wave kernel)\n",
+               M, N, K, ms, 2.0 * M * N * K / ms / 1e9);
+    }
+    vk_destroy_ctx(vk);
+}
+#endif /* LECNN_WITH_VULKAN */
+
 int main(int argc, char** argv) {
     int iters = 20;
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--iters")) iters = atoi(argv[i + 1]);
@@ -130,5 +220,9 @@ int main(int argc, char** argv) {
     if (run_int4(LECNN_BACKEND_VULKAN, iters, &b) != LECNN_OK) printf("Vulkan unavailable on this machine.\n");
     printf("-- residual chain (batched dispatch) --\n");
     if (run_chain(LECNN_BACKEND_VULKAN, iters, &b) != LECNN_OK) printf("Vulkan unavailable on this machine.\n");
+#ifdef LECNN_WITH_VULKAN
+    printf("-- cooperative-matrix FP16 GEMM (prototype) --\n");
+    run_coop_gemm();
+#endif
     return 0;
 }

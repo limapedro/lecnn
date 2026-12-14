@@ -40,6 +40,7 @@ if(LECNN_WITH_VULKAN)
       "convolution/conv.comp:conv_comp_spv"
       "convolution/conv_tiled.comp:conv_tiled_comp_spv"
       "convolution/conv_int4.comp:conv_int4_comp_spv"
+      "gemm/gemm_coop_f16.comp:gemm_coop_f16_comp_spv"
       "pixelshuffle/pixelshuffle.comp:pixelshuffle_comp_spv"
       "elementwise/relu.comp:relu_comp_spv"
       "elementwise/add.comp:add_comp_spv"
@@ -100,4 +101,9 @@ if(LECNN_BUILD_EXAMPLES)
   target_link_libraries(espcn_demo PRIVATE lecnn)
   add_executable(lecnn_benchmark tools/lecnn_benchmark.c)
   target_link_libraries(lecnn_benchmark PRIVATE lecnn)
+  if(LECNN_WITH_VULKAN)
+    target_include_directories(lecnn_benchmark PRIVATE src/backend/vulkan src/core)
+    target_link_libraries(lecnn_benchmark PRIVATE Vulkan::Vulkan)
+    target_compile_definitions(lecnn_benchmark PRIVATE LECNN_WITH_VULKAN=1)
+  endif()
 endif()

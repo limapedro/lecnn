@@ -8,3 +8,8 @@ vulkan-1.dll
 docs/hardware/sources/*.pdf
 docs/hardware/sources/*.html
 bench_prof.txt
+
+*.exe
+*.obj
+third_party/
+benchmarks/int4_mapping_tables.txt

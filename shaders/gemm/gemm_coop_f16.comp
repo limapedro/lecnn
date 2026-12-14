@@ -1,0 +1,28 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+/* Cooperative-matrix FP16 GEMM (RDNA3 WMMA via VK_KHR_cooperative_matrix).
+ * One subgroup (32 lanes) computes one 16x16 output tile per workgroup.
+ * A: [M,K] row-major f16, B: [K,N] row-major f16, C: [M,N] row-major f32.
+ * Requires M,N,K divisible by 16 (host-side fallback handles edges). */
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer ABuf { float16_t a_data[]; };
+layout(set = 0, binding = 1) readonly buffer BBuf { float16_t b_data[]; };
+layout(set = 0, binding = 3) buffer CBuf { float c_data[]; };
+layout(push_constant) uniform Push { uint M, N, K; } p;
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * 16u;
+    uint n0 = gl_WorkGroupID.y * 16u;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A_frag;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B_frag;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
+    for (int i = 0; i < acc.length(); i++) acc[i] = 0.0;
+    for (uint k = 0; k < p.K; k += 16u) {
+        coopMatLoad(A_frag, a_data, m0 * p.K + k, p.K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(B_frag, b_data, k * p.N + n0, p.N, gl_CooperativeMatrixLayoutRowMajor);
+        acc = coopMatMulAdd(A_frag, B_frag, acc);
+    }
+    coopMatStore(acc, c_data, m0 * p.N + n0, p.N, gl_CooperativeMatrixLayoutRowMajor);
+}

@@ -1,9 +1,11 @@
 #include "vk_backend_internal.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "conv_comp_spv.h"
 #include "conv_tiled_comp_spv.h"
 #include "conv_int4_comp_spv.h"
+#include "gemm_coop_f16_comp_spv.h"
 #include "pixelshuffle_comp_spv.h"
 #include "relu_comp_spv.h"
 #include "add_comp_spv.h"
@@ -19,7 +21,8 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_int4, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_int4, pipe_gemm_coop, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp;
+    int has_coop_matrix;
     VkQueryPool time_pool;
     float timestamp_period_ns;
     double last_gpu_ms;
@@ -333,6 +336,14 @@ lecnn_status vk_dispatch_conv_int4(vk_ctx* c, vk_buffer* in, vk_buffer* wpacked,
     return dispatch(c, c->pipe_conv_int4, in, wpacked, scales, bias, out, &p, sizeof(p),
                     (wout + 15) / 16, (hout + 7) / 8, n * cout);
 }
+int vk_has_coop_matrix(vk_ctx* c) { return c && c->has_coop_matrix && c->pipe_gemm_coop != VK_NULL_HANDLE; }
+typedef struct { uint32_t M, N, K; } gemm_push_t;
+lecnn_status vk_dispatch_gemm_coop_f16(vk_ctx* c, vk_buffer* A, vk_buffer* B, vk_buffer* C,
+                                       uint32_t M, uint32_t N, uint32_t K) {
+    if (!vk_has_coop_matrix(c) || (M % 16) || (N % 16) || (K % 16)) return LECNN_ERR_UNSUPPORTED;
+    gemm_push_t p = { M, N, K };
+    return dispatch(c, c->pipe_gemm_coop, A, B, NULL, C, NULL, &p, sizeof(p), (M / 16), (N / 16), 1);
+}
 lecnn_status vk_dispatch_pixelshuffle(vk_ctx* c, vk_buffer* in, vk_buffer* out, uint32_t n, uint32_t cin,
                                       uint32_t h, uint32_t w, uint32_t r, uint32_t cout) {
     ps_push_t p = { n, cin, h, w, r, cout };
@@ -360,7 +371,7 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     if (!c) return NULL;
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
     app.pApplicationName = "lecnn"; app.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
-    app.apiVersion = VK_API_VERSION_1_0;
+    app.apiVersion = VK_API_VERSION_1_1;
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pApplicationInfo = &app;
     VkResult ir = vkCreateInstance(&ici, NULL, &c->instance);
@@ -408,13 +419,38 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     free(exts);
     fprintf(stderr, "[lecnn-vk] %s: shaderFloat16=%d shaderInt8=%d cooperative_matrix=%d coop_matrix2=%d\n",
             props.deviceName, has_fp16, has_int8, has_coop, has_coop2);
+    /* Query supported cooperative-matrix shapes (M,N,K, component types, subgroup). */
+    if (has_coop) {
+        /* Resolve via proc-addr: not present in older loader import libs. */
+        PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR pfn_coop_props =
+            (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(c->instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+        uint32_t nmp = 0;
+        VkResult qr = pfn_coop_props ? pfn_coop_props(chosen, &nmp, NULL) : VK_ERROR_EXTENSION_NOT_PRESENT;
+        if (qr == VK_SUCCESS && nmp) {
+            VkCooperativeMatrixPropertiesKHR* mp = (VkCooperativeMatrixPropertiesKHR*)calloc(nmp, sizeof(VkCooperativeMatrixPropertiesKHR));
+            for (uint32_t i = 0; i < nmp; i++) { mp[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR; mp[i].pNext = NULL; }
+            if (pfn_coop_props && pfn_coop_props(chosen, &nmp, mp) == VK_SUCCESS && getenv("LECNN_PROFILE")) {
+                for (uint32_t i = 0; i < nmp; i++)
+                    fprintf(stderr, "[lecnn-vk] coopmat[%u]: M=%u N=%u K=%u Atype=%d Btype=%d Ctype=%d ResultType=%d scope=%d\n",
+                            i, mp[i].MSize, mp[i].NSize, mp[i].KSize, (int)mp[i].AType, (int)mp[i].BType,
+                            (int)mp[i].CType, (int)mp[i].ResultType, (int)mp[i].scope);
+            }
+            free(mp);
+        }
+    }
     VkPhysicalDeviceShaderFloat16Int8FeaturesKHR enable16 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
     enable16.shaderFloat16 = has_fp16 ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR enablecoop = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+    enablecoop.cooperativeMatrix = has_coop ? VK_TRUE : VK_FALSE;
+    const char* dev_exts[1] = { "VK_KHR_cooperative_matrix" };
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
     qci.queueFamilyIndex = qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
-    if (has_fp16) dci.pNext = &enable16;
+    if (has_fp16 && has_coop) { enable16.pNext = &enablecoop; dci.pNext = &enable16; }
+    else if (has_fp16) dci.pNext = &enable16;
+    else if (has_coop) dci.pNext = &enablecoop;
+    if (has_coop) { dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = has_coop ? dev_exts : NULL; }
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
     VkResult dr = vkCreateDevice(chosen, &dci, NULL, &c->device);
     if (dr != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkCreateDevice failed: %d\n", (int)dr); vkDestroyInstance(c->instance, NULL); free(c); return NULL; }
@@ -445,6 +481,8 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     c->pipe_conv = make_pipeline(c, conv_comp_spv, sizeof(conv_comp_spv) / 4);
     c->pipe_conv_tiled = make_pipeline(c, conv_tiled_comp_spv, sizeof(conv_tiled_comp_spv) / 4);
     c->pipe_conv_int4 = make_pipeline(c, conv_int4_comp_spv, sizeof(conv_int4_comp_spv) / 4);
+    c->has_coop_matrix = has_coop;
+    if (has_coop) c->pipe_gemm_coop = make_pipeline(c, gemm_coop_f16_comp_spv, sizeof(gemm_coop_f16_comp_spv) / 4);
     c->pipe_ps = make_pipeline(c, pixelshuffle_comp_spv, sizeof(pixelshuffle_comp_spv) / 4);
     c->pipe_relu = make_pipeline(c, relu_comp_spv, sizeof(relu_comp_spv) / 4);
     c->pipe_add = make_pipeline(c, add_comp_spv, sizeof(add_comp_spv) / 4);
@@ -473,6 +511,7 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_conv) vkDestroyPipeline(c->device, c->pipe_conv, NULL);
     if (c->pipe_conv_tiled) vkDestroyPipeline(c->device, c->pipe_conv_tiled, NULL);
     if (c->pipe_conv_int4) vkDestroyPipeline(c->device, c->pipe_conv_int4, NULL);
+    if (c->pipe_gemm_coop) vkDestroyPipeline(c->device, c->pipe_gemm_coop, NULL);
     if (c->pipe_ps) vkDestroyPipeline(c->device, c->pipe_ps, NULL);
     if (c->pipe_relu) vkDestroyPipeline(c->device, c->pipe_relu, NULL);
     if (c->pipe_add) vkDestroyPipeline(c->device, c->pipe_add, NULL);

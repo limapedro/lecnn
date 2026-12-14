@@ -30,6 +30,11 @@ lecnn_status vk_dispatch_conv_int4(vk_ctx* ctx, vk_buffer* in, vk_buffer* wpacke
                                    uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
                                    uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
                                    int32_t ph, int32_t pw, uint32_t relu);
+/* Cooperative-matrix FP16 GEMM: C[M,N](f32) = A[M,K](f16) * B[K,N](f16).
+ * Requires M,N,K divisible by 16 and VK_KHR_cooperative_matrix. */
+lecnn_status vk_dispatch_gemm_coop_f16(vk_ctx* ctx, vk_buffer* A, vk_buffer* B, vk_buffer* C,
+                                       uint32_t M, uint32_t N, uint32_t K);
+int vk_has_coop_matrix(vk_ctx* ctx);
 lecnn_status vk_dispatch_pixelshuffle(vk_ctx* ctx, vk_buffer* in, vk_buffer* out,
                                       uint32_t n, uint32_t cin, uint32_t h, uint32_t w,
                                       uint32_t r, uint32_t cout);

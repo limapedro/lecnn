@@ -69,6 +69,32 @@ prefetch with WMMA; (8) revisit double buffering. hipBLASLt on a W7800 hits
 56.9 of 90.4 peak FP16 TFLOPS (63%) — that's the class of target a
 coop-matrix implicit-GEMM conv kernel should chase (scaled to Navi 33).
 
+## Empirical findings on this machine (RX 7600, ROCm 7.2.1, 2026-12)
+
+- **Cooperative-matrix shapes exposed by the AMD Vulkan driver** (probed live):
+  11 combos, all 16×16×16, subgroup scope: FP16×FP16→F32, FP16→FP16, and all
+  UINT8/SINT8 sign combos → SINT32. No FP8, no INT4 component types.
+  `VK_KHR_cooperative_matrix` is present and enabled; `_2` extensions are not.
+- **Naive coop-matrix FP16 GEMM works**: one 16×16 tile per subgroup,
+  global-memory loads — hardware WMMA path verified vs CPU (max diff 2.7e-05,
+  FP16 rounding), 0.87 TFLOPS at 2048³ (hipBLASLt: ~28). The gap is exactly
+  the AMD blog's Step-1→Step-2 journey: LDS tiling, double buffering, wider tiles.
+- **RDNA3 INT4 WMMA exists at ISA level and IS reachable from LLVM**:
+  `__builtin_amdgcn_wmma_i32_16x16x16_iu4_w32` compiles and runs for gfx1102
+  (verified: all-ones fragments → every output 16). But rocWMMA does not wrap
+  INT4 for gfx11, and empirically half the w32 fragment slots are don't-care on
+  RDNA3 (only even lanes' nibbles affect the result) — the fragment mapping is
+  undocumented and hostile. Vulkan exposes no INT4 coop-matrix type either.
+  → Plan: INT4 weights unpacked in-shader to INT8, fed to INT8 coop-matrix
+  (8× weight-traffic saving, proven INT8 WMMA path), not raw IU4 WMMA.
+- **hipcc host pass is currently broken on this machine**: ROCm 7.2 clang-22
+  HIP wrapper headers conflict with VS18 `<cmath>` (`isgreater` overloads).
+  Workaround that works: **hiprtc runtime compilation** (device-only JIT from
+  a MSVC-built host program) — used by `benchmarks/hip_wmma_probe.cpp`.
+  `torch._int_mm` also crashes on this Windows ROCm build; FP16/FP32 GEMM via
+  torch works (28–31 TFLOPS FP16 / 2.2 TFLOPS FP32 at 8192³ — see
+  `benchmarks/rocm_ceiling.py`).
+
 ## LeCNN kernel roadmap implied by the above
 
 1. ✅ done: tiled shared-memory FP32 direct conv (GPU 1.51 ms on the bench conv;
