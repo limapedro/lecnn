@@ -129,7 +129,9 @@ endif()
 if(LEC_ROCM_FOUND)
   target_include_directories(lecnn PRIVATE ${LEC_ROCM_INCLUDE_DIR} src/backend/rocm src/core)
   target_link_libraries(lecnn PRIVATE ${LEC_ROCM_HIP_LIB} ${LEC_ROCM_RTC_LIB})
-  target_compile_definitions(lecnn PRIVATE LECNN_WITH_ROCM=1 __HIP_PLATFORM_AMD__=1)
+  target_compile_definitions(lecnn PRIVATE LECNN_WITH_ROCM=1 __HIP_PLATFORM_AMD__=1
+    LEC_ROCWMMA_INCLUDE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/third_party/rocwmma"
+    LEC_ROCM_SDK_INCLUDE="${LEC_ROCM_INCLUDE_DIR}")
 endif()
 if(LECNN_WITH_VULKAN)
   # MSVC has no libm; math functions come from CRT. GCC/MinGW needs -lm.

@@ -263,7 +263,7 @@ static lecnn_status run_conv1x1(lecnn_backend_kind be, int fp16, int iters, doub
     return st;
 }
 /* FP16 3x3 conv 64->64 @128x128 via tiled-FP16 kernel (gpu time proves path). */
-static lecnn_status run_f16_3x3(int iters, double* avg_ms) {
+static lecnn_status run_f16_3x3_be(lecnn_backend_kind be, int iters, double* avg_ms) {
     lecnn_graph* g = lecnn_graph_create();
     uint32_t in = lecnn_graph_add_slot(g);
     int64_t ish[4] = { 1, 64, 128, 128 };
@@ -296,7 +296,7 @@ static lecnn_status run_f16_3x3(int iters, double* avg_ms) {
     lecnn_graph_add_node(g, &nd);
     g->output_slot = o;
     lecnn_context* ctx = NULL;
-    lecnn_status st = lecnn_context_create(&ctx, LECNN_BACKEND_VULKAN);
+    lecnn_status st = lecnn_context_create(&ctx, be);
     if (st) { lecnn_graph_destroy(g); return st; }
     double tot = 0;
     for (int i = 0; i < iters; i++) {
@@ -306,7 +306,7 @@ static lecnn_status run_f16_3x3(int iters, double* avg_ms) {
     }
     *avg_ms = iters ? tot / iters : 0;
     printf("%-8s %-9s device=%-38s avg %.3f ms/iter (wall) gpu=%.3f ms (FP16 3x3 conv 64->64 @128x128)\n",
-           "vulkan", "fp16-3x3", lecnn_context_device_name(ctx), *avg_ms, lecnn_context_last_gpu_ms(ctx));
+           be == LECNN_BACKEND_ROCM ? "rocm" : "vulkan", "fp16-3x3", lecnn_context_device_name(ctx), *avg_ms, lecnn_context_last_gpu_ms(ctx));
     lecnn_context_destroy(ctx);
     lecnn_graph_destroy(g);
     return st;
@@ -461,7 +461,8 @@ int main(int argc, char** argv) {
     printf("-- 1x1 conv FP32 vs FP16 (coop GEMM) --\n");
     if (run_conv1x1(LECNN_BACKEND_VULKAN, 0, iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_conv1x1(LECNN_BACKEND_VULKAN, 1, iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
-    if (run_f16_3x3(iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
+    if (run_f16_3x3_be(LECNN_BACKEND_VULKAN, iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
+    if (run_f16_3x3_be(LECNN_BACKEND_ROCM, iters, &b) != LECNN_OK) printf("ROCm unavailable.\n");
     if (run_int4_1x1_k(iters, &b, 1) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_int4_1x1_k(iters, &b, 3) != LECNN_OK) printf("Vulkan unavailable.\n");
     printf("-- ESPCN end-to-end FP16 --\n");

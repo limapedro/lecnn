@@ -99,6 +99,20 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
     }
     return LECNN_ERR_UNSUPPORTED;
 }
+#ifdef LECNN_WITH_ROCM
+static hip_buffer_t* rocm_upload_weight(rocm_ctx* rc, lecnn_tensor* t) {
+    hip_buffer_t* b = (hip_buffer_t*)t->device_buffer;
+    if (b && t->device_version == t->version && b->size == t->size_bytes) return b;
+    if (!b || b->size != t->size_bytes) {
+        if (b) rocm_buffer_release(rc, b);
+        b = rocm_buffer_acquire(rc, t->size_bytes);
+        t->device_buffer = b;
+    }
+    if (!b || rocm_upload(rc, b, t->data, t->size_bytes) != LECNN_OK) return NULL;
+    t->device_version = t->version;
+    return b;
+}
+#endif
 #ifdef LECNN_WITH_VULKAN
 /* Upload-if-stale helper for weight/bias slots: reuses the cached device
  * buffer when the tensor version is unchanged, re-uploads after mark_dirty. */
@@ -193,8 +207,44 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
             if (!outbuf || !inbuf2) return LECNN_ERR_BACKEND;
             lecnn_status st = LECNN_OK;
             switch (nd->op) {
-                case LECNN_OP_CONV2D: { /* R1: CPU fallback (GPU GEMM conv lands in R2) */
+                case LECNN_OP_CONV2D: { /* FP16 rocWMMA implicit GEMM if eligible, else CPU fallback */
                     lecnn_tensor* w = &graph->slots[nd->weight];
+                    if (w->dtype == LECNN_F16 && nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
+                        in->shape[0] == 1 && out->dtype == LECNN_F32 && nd->bias != UINT32_MAX &&
+                        (in->dtype == LECNN_F16 || in->dtype == LECNN_F32)) {
+                        hip_buffer_t* xbuf = inbuf2;
+                        hip_buffer_t* scr = NULL;
+                        lecnn_status gst = LECNN_OK;
+                        if (in->dtype == LECNN_F32) {
+                            scr = rocm_buffer_acquire(rc, (size_t)lecnn_tensor_numel(in) * 2);
+                            if (!scr || rocm_dispatch_convert_f32_to_f16(rc, inbuf2, scr, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) gst = LECNN_ERR_BACKEND;
+                            else xbuf = scr;
+                        }
+                        hip_buffer_t* wbuf = NULL;
+                        hip_buffer_t* bbuf = NULL;
+                        if (gst == LECNN_OK) {
+                            wbuf = rocm_upload_weight(rc, w);
+                            bbuf = rocm_upload_weight(rc, &graph->slots[nd->bias]);
+                            if (!wbuf || !bbuf) gst = LECNN_ERR_BACKEND;
+                        }
+                        if (gst == LECNN_OK) {
+                            gst = rocm_dispatch_conv_gemm_f16(rc, wbuf, xbuf, outbuf,
+                                (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                                (uint32_t)out->shape[2], (uint32_t)out->shape[3],
+                                (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
+                                nd->pad_h, nd->pad_w);
+                            if (gst == LECNN_OK)
+                                gst = rocm_dispatch_bias_add(rc, outbuf, bbuf, (uint64_t)lecnn_tensor_numel(out),
+                                                             (uint32_t)(out->shape[2] * out->shape[3]));
+                            if (gst == LECNN_OK && nd->relu)
+                                gst = rocm_dispatch_relu(rc, outbuf, (uint64_t)lecnn_tensor_numel(out), 0.0f);
+                        }
+                        if (scr) rocm_buffer_release(rc, scr);
+                        if (gst == LECNN_OK) break;
+                        if (gst != LECNN_ERR_UNSUPPORTED) { ctx->last_execute_ms = now_ms() - t0; return gst; }
+                        /* UNSUPPORTED: fall through to CPU fallback below */
+                    }
+                    /* CPU fallback for ROCm conv */
                     if (!in->data) in->data = (float*)calloc(1, in->size_bytes ? in->size_bytes : 4);
                     st = rocm_download(rc, inbuf2, in->data, in->size_bytes);
                     if (st == LECNN_OK) {

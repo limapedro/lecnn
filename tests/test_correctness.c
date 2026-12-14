@@ -1035,6 +1035,63 @@ int main(void) {
         if (rc) lecnn_graph_destroy(rc);
         if (rv) lecnn_graph_destroy(rv);
     }
+    /* 24. ROCm FP16 implicit-GEMM conv (rocWMMA): CPU vs ROCm */
+    {
+        lecnn_graph* fc = NULL; lecnn_graph* fv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 64, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_F16, 4, ish);
+            uint32_t sd = 53;
+            {
+                int64_t n = lecnn_tensor_numel(&g->slots[in]);
+                uint16_t* h = (uint16_t*)g->slots[in].data;
+                for (int64_t i = 0; i < n; i++) {
+                    sd = sd * 1664525u + 1013904223u;
+                    float u = (float)((sd >> 8) & 0xFFFFFFu) / 16777216.0f;
+                    h[i] = lecnn_float_to_half((u * 2.0f - 1.0f) * 0.3f);
+                }
+            }
+            g->input_slot = in;
+            int64_t ws[4] = {64, 64, 3, 3};
+            uint32_t wi = lecnn_graph_add_weight(g, LECNN_F16, 4, ws);
+            {
+                lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+                lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+                uint32_t s2 = 59; lecnn_tensor_fill_random(&wf, 0.05f, &s2);
+                uint16_t* h = (uint16_t*)g->slots[wi].data;
+                int64_t n = lecnn_tensor_numel(&wf);
+                for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(wf.data[i]);
+                lecnn_tensor_release(&wf);
+            }
+            int64_t bs[4] = {64, 1, 1, 1};
+            uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = wi; nd.bias = bi; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 1; nd.groups = 1; nd.relu = 1;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_ROCM;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: ROCm GEMM unavailable (status %d)\n", (int)st); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "ROCm-GEMM CPU runs" : "ROCm FP16 GEMM conv runs");
+            if (pass == 1) printf("  (rocm gpu=%.3f ms)\n", lecnn_context_last_gpu_ms(ctx));
+            lecnn_context_destroy(ctx);
+            if (pass == 0) fc = g; else fv = g;
+        }
+        if (fc && fv) {
+            double d = maxdiff(&fc->slots[fc->output_slot], &fv->slots[fv->output_slot]);
+            printf("  ROCm GEMM CPU-vs-ROCm max diff = %g\n", d);
+            CHECK(d < 1e-3, "ROCm FP16 implicit GEMM matches CPU oracle (<1e-3)");
+        }
+        if (fc) lecnn_graph_destroy(fc);
+        if (fv) lecnn_graph_destroy(fv);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);
