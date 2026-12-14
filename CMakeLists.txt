@@ -62,6 +62,8 @@ if(LECNN_WITH_VULKAN)
       "elementwise/convert_f16_to_f32.comp:convert_f16_to_f32_comp_spv"
       "gemm/gradw_gemm_f16_tiled64.comp:gradw_gemm_f16_tiled64_comp_spv"
       "gemm/gradx_gemm_f16_tiled64.comp:gradx_gemm_f16_tiled64_comp_spv"
+      "gemm/gradw_gemm_f16_w32.comp:gradw_gemm_f16_w32_comp_spv"
+      "gemm/gradx_gemm_f16_w32.comp:gradx_gemm_f16_w32_comp_spv"
       "convolution/col2im.comp:col2im_comp_spv"
       "elementwise/reduce_bias_grad.comp:reduce_bias_grad_comp_spv"
       "pixelshuffle/pixelshuffle.comp:pixelshuffle_comp_spv"
