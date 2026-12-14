@@ -2,13 +2,16 @@
 #include "lecnn/tensor.h"
 #include <vulkan/vulkan.h>
 typedef struct vk_ctx vk_ctx;
+typedef struct vk_block vk_block;
 typedef struct vk_buffer {
     VkBuffer buffer;
     VkDeviceMemory memory;
     size_t size;
+    size_t offset; /* byte offset within buffer (sub-allocated) */
+    vk_block* blk; /* non-NULL: sub-allocation of a pool block */
     struct vk_buffer* next_free; /* pool freelist link when idle */
     int in_use;
-    int retired; /* >threshold size: destroy at batch end instead of reuse */
+    int retired; /* 1=destroy at batch end (dedicated), 2=quarantined suballoc */
 } vk_buffer;
 vk_ctx* vk_create_ctx(char* name_out, size_t name_cap);
 void vk_destroy_ctx(vk_ctx* ctx);

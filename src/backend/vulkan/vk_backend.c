@@ -31,6 +31,15 @@
 #include "col2im_comp_spv.h"
 #include "reduce_bias_grad_comp_spv.h"
 
+typedef struct blk_free { size_t offset, size; struct blk_free* next; } blk_free_t;
+struct vk_block {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    size_t cap;
+    blk_free_t* free_list; /* sorted by offset, coalesced */
+    vk_block* next;
+};
+
 struct vk_ctx {
     VkInstance instance;
     VkPhysicalDevice physical;
@@ -49,6 +58,7 @@ struct vk_ctx {
     double segment_gpu_ms;
     VkPipelineLayout layout;
     vk_buffer* all; /* every allocation ever made (freelist = !in_use entries) */
+    vk_block* blocks; /* sub-allocator blocks for <=64MB allocations */
     /* Batched recording: when batching, uploads/dispatches record into
        batch_cmd and a single submit+wait happens at vk_batch_end. */
     VkCommandBuffer batch_cmd;
@@ -102,23 +112,96 @@ static vk_buffer* buffer_create(vk_ctx* c, size_t bytes) {
     return b;
 }
 static void buffer_destroy(vk_ctx* c, vk_buffer* b);
+/* ---- block sub-allocator (<=64MB allocations carve from 256MB blocks) ---- */
+static vk_block* block_create(vk_ctx* c, size_t cap) {
+    vk_block* bl = (vk_block*)calloc(1, sizeof(vk_block));
+    if (!bl) return NULL;
+    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bi.size = cap;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(c->device, &bi, NULL, &bl->buffer) != VK_SUCCESS) { free(bl); return NULL; }
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(c->device, bl->buffer, &mr);
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = find_memory(c->physical, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &ai, NULL, &bl->memory) != VK_SUCCESS) {
+        vkDestroyBuffer(c->device, bl->buffer, NULL); free(bl); return NULL;
+    }
+    vkBindBufferMemory(c->device, bl->buffer, bl->memory, 0);
+    bl->cap = cap;
+    blk_free_t* f = (blk_free_t*)malloc(sizeof(blk_free_t));
+    if (!f) { vkDestroyBuffer(c->device, bl->buffer, NULL); vkFreeMemory(c->device, bl->memory, NULL); free(bl); return NULL; }
+    f->offset = 0; f->size = cap; f->next = NULL;
+    bl->free_list = f;
+    bl->next = c->blocks; c->blocks = bl;
+    return bl;
+}
+static void block_free_chunk(vk_block* bl, size_t off, size_t sz) {
+    blk_free_t* node = (blk_free_t*)malloc(sizeof(blk_free_t));
+    if (!node) return; /* leak chunk on OOM of tiny host alloc (should not happen) */
+    node->offset = off; node->size = sz;
+    blk_free_t** pp = &bl->free_list;
+    while (*pp && (*pp)->offset < off) pp = &(*pp)->next;
+    node->next = *pp; *pp = node;
+    /* coalesce with next */
+    if (node->next && node->offset + node->size == node->next->offset) {
+        blk_free_t* nx = node->next;
+        node->size += nx->size; node->next = nx->next; free(nx);
+    }
+    /* coalesce with prev */
+    blk_free_t* prev = NULL;
+    for (blk_free_t* f = bl->free_list; f && f != node; f = f->next) prev = f;
+    if (prev && prev->offset + prev->size == node->offset) {
+        prev->size += node->size; prev->next = node->next; free(node);
+    }
+}
+static void suballoc_return(vk_ctx* c, vk_buffer* b) {
+    block_free_chunk(b->blk, b->offset, b->size);
+    vk_buffer** pp = &c->all;
+    while (*pp && *pp != b) pp = &(*pp)->next_free;
+    if (*pp == b) *pp = b->next_free;
+    free(b);
+}
 #define LECNN_POOL_RETIRE_BYTES (256u * 1024u * 1024u)
 static void pool_trim_large_free(vk_ctx* c) {
     vk_buffer* b = c->all;
     while (b) {
         vk_buffer* nx = b->next_free;
-        if (!b->in_use && b->size > LECNN_POOL_RETIRE_BYTES) buffer_destroy(c, b);
+        if (!b->in_use && !b->blk && b->size > LECNN_POOL_RETIRE_BYTES) buffer_destroy(c, b);
         b = nx;
     }
 }
 vk_buffer* vk_buffer_acquire(vk_ctx* c, size_t bytes) {
-    /* Exact-size reuse only: best-fit (size >= requested) was tried and
-       corrupted results (oversized buffers alias descriptor ranges across
-       batched dispatches). Buffers >256MB are retired on release and destroyed
-       at batch end (see vk_buffer_release), bounding retained pool memory
-       while keeping common activation sizes cached across executes. */
+    /* Two tiers:
+     * - dedicated buffers (exact-size cache, >64MB or fallback): historical
+     *   path; >256MB retired to the driver at batch end.
+     * - sub-allocations carving 256MB blocks (<=64MB): fast, bounded memory,
+     *   freed chunks quarantined until batch end (never reused sight-unseen
+     *   within the batch that recorded readers of the previous contents). */
     for (vk_buffer* b = c->all; b; b = b->next_free)
-        if (!b->in_use && b->size == bytes) { b->in_use = 1; return b; }
+        if (!b->in_use && !b->blk && b->size == bytes) { b->in_use = 1; return b; }
+    if (bytes <= 64u * 1024u * 1024u) {
+        size_t need = (bytes + 255) & ~(size_t)255;
+        for (vk_block* bl = c->blocks; bl; bl = bl->next) {
+            for (blk_free_t** pp = &bl->free_list; *pp; pp = &(*pp)->next) {
+                blk_free_t* f = *pp;
+                if (f->size < need) continue;
+                vk_buffer* b = (vk_buffer*)calloc(1, sizeof(vk_buffer));
+                if (!b) return NULL;
+                b->buffer = bl->buffer; b->memory = bl->memory;
+                b->offset = f->offset; b->size = need; b->blk = bl; b->in_use = 1;
+                if (f->size == need) { *pp = f->next; free(f); }
+                else { f->offset += need; f->size -= need; }
+                b->next_free = c->all; c->all = b;
+                return b;
+            }
+        }
+        vk_block* bl = block_create(c, need > (256u * 1024u * 1024u) ? need : (256u * 1024u * 1024u));
+        if (bl) return vk_buffer_acquire(c, bytes); /* retry now that a block exists */
+        /* block creation failed (OOM): flush/trim/retry via dedicated path below */
+    }
     vk_buffer* nb = buffer_create(c, bytes);
     if (!nb) {
         /* OOM: flush any pending batch (completes its commands), trim cached
@@ -126,6 +209,10 @@ vk_buffer* vk_buffer_acquire(vk_ctx* c, size_t bytes) {
         if (c->batching) vk_batch_end(c);
         pool_trim_large_free(c);
         nb = buffer_create(c, bytes);
+        if (!nb && bytes <= 64u * 1024u * 1024u) {
+            vk_block* bl = block_create(c, 256u * 1024u * 1024u);
+            if (bl) nb = vk_buffer_acquire(c, bytes);
+        }
     }
     return nb;
 }
@@ -144,6 +231,11 @@ static void buffer_destroy(vk_ctx* c, vk_buffer* b) {
 }
 void vk_buffer_release(vk_ctx* c, vk_buffer* b) {
     if (!b) return;
+    if (b->blk) {
+        if (c->batching) { b->retired = 2; return; } /* quarantined until batch end */
+        suballoc_return(c, b);
+        return;
+    }
     if (b->size > LECNN_POOL_RETIRE_BYTES) {
         if (c->batching) { b->retired = 1; return; } /* destroyed at batch end */
         buffer_destroy(c, b);
@@ -155,15 +247,29 @@ static void retire_sweep(vk_ctx* c) {
     vk_buffer* b = c->all;
     while (b) {
         vk_buffer* nx = b->next_free;
-        if (b->retired) buffer_destroy(c, b);
+        if (b->retired == 1) buffer_destroy(c, b);
+        else if (b->retired == 2) suballoc_return(c, b);
         b = nx;
     }
 }
 void vk_buffer_free_all(vk_ctx* c) {
     if (!c) return;
     vk_buffer* b = c->all;
-    while (b) { vk_buffer* nx = b->next_free; vkDestroyBuffer(c->device, b->buffer, NULL); vkFreeMemory(c->device, b->memory, NULL); free(b); b = nx; }
+    while (b) {
+        vk_buffer* nx = b->next_free;
+        if (!b->blk) { vkDestroyBuffer(c->device, b->buffer, NULL); vkFreeMemory(c->device, b->memory, NULL); }
+        free(b); b = nx;
+    }
     c->all = NULL;
+    vk_block* bl = c->blocks;
+    while (bl) {
+        vk_block* nx = bl->next;
+        while (bl->free_list) { blk_free_t* f = bl->free_list; bl->free_list = f->next; free(f); }
+        vkDestroyBuffer(c->device, bl->buffer, NULL);
+        vkFreeMemory(c->device, bl->memory, NULL);
+        free(bl); bl = nx;
+    }
+    c->blocks = NULL;
 }
 static VkCommandBuffer begin_cmd(vk_ctx* c) {
     VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
@@ -285,7 +391,7 @@ lecnn_status vk_upload(vk_ctx* c, vk_buffer* dst, const void* host, size_t bytes
     if (!p) return LECNN_ERR_BACKEND;
     memcpy(p, host, bytes);
     VkCommandBuffer cmd = record_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
-    VkBufferCopy region = { 0, 0, bytes };
+    VkBufferCopy region = { 0, dst->offset, bytes };
     vkCmdCopyBuffer(cmd, c->stg_buf[slot], dst->buffer, 1, &region);
     if (c->batching) { c->uploads_in_batch++; return LECNN_OK; }
     return submit_wait(c, cmd);
@@ -296,7 +402,7 @@ lecnn_status vk_copy_device(vk_ctx* c, vk_buffer* dst, const vk_buffer* src, siz
 lecnn_status vk_copy_region(vk_ctx* c, vk_buffer* dst, size_t dst_off, const vk_buffer* src, size_t src_off, size_t bytes) {
     VkCommandBuffer cmd = record_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
     if (c->batching) batch_barrier(cmd); /* compute -> transfer visibility */
-    VkBufferCopy region = { src_off, dst_off, bytes };
+    VkBufferCopy region = { src_off + src->offset, dst_off + dst->offset, bytes };
     vkCmdCopyBuffer(cmd, src->buffer, dst->buffer, 1, &region);
     return finish_cmd(c, cmd);
 }
@@ -323,7 +429,7 @@ lecnn_status vk_download(vk_ctx* c, const vk_buffer* src, void* host, size_t byt
     VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, c->dl_mem, 0, bytes };
     vkFlushMappedMemoryRanges(c->device, 1, &range); /* harmless if already coherent */
     VkCommandBuffer cmd = begin_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
-    VkBufferCopy region = { 0, 0, bytes };
+    VkBufferCopy region = { src->offset, 0, bytes };
     vkCmdCopyBuffer(cmd, src->buffer, c->dl_buf, 1, &region);
     lecnn_status st = submit_wait(c, cmd);
     if (st == LECNN_OK) {
@@ -347,7 +453,7 @@ static lecnn_status dispatch(vk_ctx* c, VkPipeline pipe, vk_buffer* b0, vk_buffe
     VkDescriptorBufferInfo binfos[5]; VkWriteDescriptorSet writes[5]; uint32_t nw = 0;
     for (uint32_t i = 0; i < 5; i++) {
         if (!bufs[i]) continue;
-        binfos[i] = (VkDescriptorBufferInfo){ bufs[i]->buffer, 0, VK_WHOLE_SIZE };
+        binfos[i] = (VkDescriptorBufferInfo){ bufs[i]->buffer, bufs[i]->offset, bufs[i]->size };
         writes[nw] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
         writes[nw].dstSet = ds; writes[nw].dstBinding = i; writes[nw].descriptorCount = 1;
         writes[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[nw].pBufferInfo = &binfos[i];
