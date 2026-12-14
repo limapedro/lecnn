@@ -251,22 +251,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                                 (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
                                 (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
                                 nd->pad_h, nd->pad_w, nd->relu);
-                            int fused_done = (gs == LECNN_OK);
-                            if (gs == LECNN_ERR_UNSUPPORTED)
-                                gs = vk_dispatch_conv_gemm_f16(vk, cinbuf, wbuf16, coutbuf,
-                                (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
-                                (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
-                                nd->pad_h, nd->pad_w);
-                            if (gs == LECNN_OK) {
-                                if (!fused_done) {
-                                    uint32_t HWo = (uint32_t)(out->shape[2] * out->shape[3]);
-                                    gs = vk_dispatch_bias_add(vk, coutbuf, bbuf16, (uint64_t)lecnn_tensor_numel(out), HWo);
-                                    if (gs == LECNN_OK && nd->relu)
-                                        gs = vk_dispatch_relu(vk, coutbuf, (uint64_t)lecnn_tensor_numel(out), 0.0f);
-                                }
-                                if (gs != LECNN_OK) return gs;
-                                break;
-                            }
+                            if (gs == LECNN_OK) break;
                             if (gs != LECNN_ERR_UNSUPPORTED) return gs;
                             /* UNSUPPORTED (shape/subgroup): fall through to tiled FP16. */
                         }
