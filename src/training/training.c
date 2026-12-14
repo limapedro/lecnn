@@ -1,5 +1,9 @@
 #include "lecnn/training.h"
 #include <math.h>
+#ifdef LECNN_WITH_VULKAN
+#include "../core/context_internal.h"
+#include "vk_backend_internal.h"
+#endif
 void lecnn_backward_relu(const float* input, const float* grad_out, float* grad_in, int64_t n, float alpha) {
     for (int64_t i = 0; i < n; i++) grad_in[i] = grad_out[i] * (input[i] > 0 ? 1.0f : alpha);
 }
@@ -160,6 +164,84 @@ static float* ensure_grad(lecnn_trainer* tr, uint32_t slot) {
     }
     return tr->grads[slot];
 }
+static int grad_add(lecnn_trainer* tr, uint32_t slot, const float* src, int64_t n);
+#ifdef LECNN_WITH_VULKAN
+/* GPU FP16 conv backward via GEMMs. Returns 1=done, 0=fallback to CPU, -1=error. */
+static int trainer_gpu_backward_conv(lecnn_trainer* tr, lecnn_context* ctx, lecnn_node* nd,
+                                     const float* go, const float* out_act) {
+    if (ctx->backend != LECNN_BACKEND_VULKAN || !ctx->vk) return 0;
+    vk_ctx* vk = (vk_ctx*)ctx->vk;
+    lecnn_graph* g = tr->graph;
+    lecnn_tensor* in_t = &g->slots[nd->inputs[0]];
+    lecnn_tensor* w_t = &g->slots[nd->weight];
+    lecnn_tensor* out_t = &g->slots[nd->output];
+    if (in_t->dtype != LECNN_F16 || w_t->dtype != LECNN_F16) return 0;
+    if (nd->stride_h != 1 || nd->stride_w != 1 || (nd->groups > 1) || in_t->shape[0] != 1) return 0;
+    if (!in_t->device_buffer || !w_t->device_buffer) return 0;
+    uint32_t cin = (uint32_t)in_t->shape[1], hin = (uint32_t)in_t->shape[2], win = (uint32_t)in_t->shape[3];
+    uint32_t cout = (uint32_t)w_t->shape[0], kh = (uint32_t)w_t->shape[2], kw = (uint32_t)w_t->shape[3];
+    uint32_t hout = (uint32_t)out_t->shape[2], wout = (uint32_t)out_t->shape[3];
+    uint32_t ktot = cin * kh * kw, hwout = hout * wout;
+    if ((cout % 64) || (ktot % 64) || (hwout % 64)) return 0;
+    /* masked gout (fused relu), packed FP16 upload */
+    int64_t gon = lecnn_tensor_numel(out_t);
+    uint16_t* pack = (uint16_t*)malloc((size_t)gon * 2);
+    if (!pack) return -1;
+    for (int64_t i = 0; i < gon; i++) {
+        float v = go[i];
+        if (nd->relu && out_act[i] <= 0.0f) v = 0.0f;
+        pack[i] = lecnn_float_to_half(v);
+    }
+    vk_buffer* goutb = vk_buffer_acquire(vk, (size_t)gon * 2);
+    vk_buffer* gwbuf = vk_buffer_acquire(vk, (size_t)cout * ktot * 4);
+    vk_buffer* gimg = vk_buffer_acquire(vk, (size_t)ktot * hwout * 4);
+    vk_buffer* gxbuf = vk_buffer_acquire(vk, (size_t)cin * hin * win * 4);
+    vk_buffer* gbbuf = (nd->bias != UINT32_MAX) ? vk_buffer_acquire(vk, (size_t)cout * 4) : NULL;
+    int ok = goutb && gwbuf && gimg && gxbuf && (!nd->bias || nd->bias == UINT32_MAX || gbbuf);
+    lecnn_status st = LECNN_ERR_BACKEND;
+    if (ok && vk_upload(vk, goutb, pack, (size_t)gon * 2) == LECNN_OK)
+        st = vk_dispatch_gradw_gemm_f16(vk, goutb, (vk_buffer*)in_t->device_buffer, gwbuf,
+                                        cin, hin, win, hout, wout, cout, kh, kw, nd->pad_h, nd->pad_w);
+    if (ok && st == LECNN_OK && tr->pgrads[nd->weight]) {
+        float* host = (float*)malloc((size_t)cout * ktot * 4);
+        if (host && vk_download(vk, gwbuf, host, (size_t)cout * ktot * 4) == LECNN_OK) {
+            int64_t wn = (int64_t)cout * ktot;
+            for (int64_t i = 0; i < wn; i++) tr->pgrads[nd->weight][i] += host[i];
+        } else ok = 0;
+        free(host);
+    }
+    if (ok && nd->bias != UINT32_MAX && tr->pgrads[nd->bias]) {
+        if (vk_dispatch_reduce_bias_grad(vk, goutb, gbbuf, cout, hwout) != LECNN_OK) ok = 0;
+        else {
+            float* host = (float*)malloc((size_t)cout * 4);
+            if (host && vk_download(vk, gbbuf, host, (size_t)cout * 4) == LECNN_OK) {
+                for (uint32_t i = 0; i < cout; i++) tr->pgrads[nd->bias][i] += host[i];
+            } else ok = 0;
+            free(host);
+        }
+    }
+    if (ok) {
+        st = vk_dispatch_gradx_gemm_f16(vk, (vk_buffer*)w_t->device_buffer, goutb, gimg, cout, ktot, hwout);
+        if (st == LECNN_OK) st = vk_dispatch_col2im(vk, gimg, gxbuf, cin, hin, win, hout, wout, kh, kw, nd->pad_h, nd->pad_w);
+        if (st == LECNN_OK) {
+            float* host = (float*)malloc((size_t)cin * hin * win * 4);
+            if (host && vk_download(vk, gxbuf, host, (size_t)cin * hin * win * 4) == LECNN_OK) {
+                ok = grad_add(tr, nd->inputs[0], host, (int64_t)cin * hin * win);
+            } else ok = 0;
+            free(host);
+        } else ok = 0;
+    }
+    if (goutb) vk_buffer_release(vk, goutb);
+    if (gwbuf) vk_buffer_release(vk, gwbuf);
+    if (gimg) vk_buffer_release(vk, gimg);
+    if (gxbuf) vk_buffer_release(vk, gxbuf);
+    if (gbbuf) vk_buffer_release(vk, gbbuf);
+    free(pack);
+    if (!ok) return (st == LECNN_ERR_UNSUPPORTED) ? 0 : -1;
+    return 1;
+}
+#endif
+
 static int grad_add(lecnn_trainer* tr, uint32_t slot, const float* src, int64_t n) {
     float* g = ensure_grad(tr, slot);
     if (!g) return 0;
@@ -263,6 +345,13 @@ static float trainer_accumulate_impl(lecnn_trainer* tr, lecnn_context* ctx, cons
         int64_t gon = lecnn_tensor_numel(&g->slots[nd->output]);
         switch (nd->op) {
             case LECNN_OP_CONV2D: {
+#ifdef LECNN_WITH_VULKAN
+                {
+                    int gr = trainer_gpu_backward_conv(tr, ctx, nd, go, out_act);
+                    if (gr > 0) { lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act); break; }
+                    if (gr < 0) { lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act); lecnn_tensor_release(&tmp_out); return -1.0f; }
+                }
+#endif
                 /* fused relu mask from post-activation (monotonic) */
                 float* gconv = go;
                 float* masked = NULL;

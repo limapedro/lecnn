@@ -50,6 +50,16 @@ lecnn_status vk_dispatch_add(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer*
 lecnn_status vk_dispatch_mul(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count);
 lecnn_status vk_dispatch_clamp(vk_ctx* ctx, vk_buffer* buf, uint64_t count, float lo, float hi);
 lecnn_status vk_dispatch_bias_add(vk_ctx* ctx, vk_buffer* data, vk_buffer* bias, uint64_t count, uint32_t hw);
+/* GPU backward-conv pieces (FP16 activations/weights, F32 grads out). */
+lecnn_status vk_dispatch_gradw_gemm_f16(vk_ctx* ctx, vk_buffer* gout, vk_buffer* x, vk_buffer* gw,
+                                        uint32_t cin, uint32_t hin, uint32_t win, uint32_t hout, uint32_t wout,
+                                        uint32_t cout, uint32_t kh, uint32_t kw, int32_t ph, int32_t pw);
+lecnn_status vk_dispatch_gradx_gemm_f16(vk_ctx* ctx, vk_buffer* w, vk_buffer* gout, vk_buffer* gimg,
+                                        uint32_t cout, uint32_t ktot, uint32_t hwout);
+lecnn_status vk_dispatch_col2im(vk_ctx* ctx, vk_buffer* gimg, vk_buffer* gx,
+                                uint32_t cin, uint32_t hin, uint32_t win, uint32_t hout, uint32_t wout,
+                                uint32_t kh, uint32_t kw, int32_t ph, int32_t pw);
+lecnn_status vk_dispatch_reduce_bias_grad(vk_ctx* ctx, vk_buffer* gout, vk_buffer* gb, uint32_t cout, uint32_t hw);
 lecnn_status vk_dispatch_convert_f32_to_f16(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count);
 lecnn_status vk_dispatch_convert_f16_to_f32(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count);
 /* INT4xINT8 coop GEMM (Wave64/subgroup64 only): packedW = int4 nibbles 8/word,

@@ -22,6 +22,10 @@
 #include "bias_add_comp_spv.h"
 #include "convert_f32_to_f16_comp_spv.h"
 #include "convert_f16_to_f32_comp_spv.h"
+#include "gradw_gemm_f16_tiled64_comp_spv.h"
+#include "gradx_gemm_f16_tiled64_comp_spv.h"
+#include "col2im_comp_spv.h"
+#include "reduce_bias_grad_comp_spv.h"
 
 struct vk_ctx {
     VkInstance instance;
@@ -32,7 +36,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_int4, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_int4, pipe_gradw, pipe_gradx, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
     int has_coop_matrix;
     uint32_t subgroup_size;
     VkQueryPool time_pool;
@@ -399,6 +403,37 @@ lecnn_status vk_dispatch_conv_gemm_int4(vk_ctx* c, vk_buffer* packedW, vk_buffer
     return dispatch(c, c->pipe_conv_gemm_int4, packedW, act, NULL, outI32, NULL, &p, sizeof(p),
                     (cout / 64), (hwout / 64), 1);
 }
+lecnn_status vk_dispatch_gradw_gemm_f16(vk_ctx* c, vk_buffer* gout, vk_buffer* x, vk_buffer* gw,
+                                        uint32_t cin, uint32_t hin, uint32_t win, uint32_t hout, uint32_t wout,
+                                        uint32_t cout, uint32_t kh, uint32_t kw, int32_t ph, int32_t pw) {
+    if (!c->pipe_gradw || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
+    uint32_t ktot = cin * kh * kw, hwout = hout * wout;
+    if ((cout % 64) || (ktot % 64) || (hwout % 64)) return LECNN_ERR_UNSUPPORTED;
+    conv_gemm_push_t p = { cout, hwout, ktot, cin, hin, win, hout, wout, kh, kw, ph, pw };
+    return dispatch(c, c->pipe_gradw, gout, x, NULL, gw, NULL, &p, sizeof(p), (cout / 64), (ktot / 64), 1);
+}
+lecnn_status vk_dispatch_gradx_gemm_f16(vk_ctx* c, vk_buffer* w, vk_buffer* gout, vk_buffer* gimg,
+                                        uint32_t cout, uint32_t ktot, uint32_t hwout) {
+    if (!c->pipe_gradx || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
+    if ((cout % 64) || (ktot % 64) || (hwout % 64)) return LECNN_ERR_UNSUPPORTED;
+    gemm_push_t p = { ktot, hwout, cout };
+    return dispatch(c, c->pipe_gradx, w, gout, NULL, gimg, NULL, &p, sizeof(p), (ktot / 64), (hwout / 64), 1);
+}
+typedef struct { uint32_t cin, hin, win, hout, wout, kh, kw; int32_t ph, pw; uint32_t count; } col2im_push_t;
+lecnn_status vk_dispatch_col2im(vk_ctx* c, vk_buffer* gimg, vk_buffer* gx,
+                                uint32_t cin, uint32_t hin, uint32_t win, uint32_t hout, uint32_t wout,
+                                uint32_t kh, uint32_t kw, int32_t ph, int32_t pw) {
+    if (!c->pipe_col2im) return LECNN_ERR_UNSUPPORTED;
+    uint32_t count = cin * hin * win;
+    col2im_push_t p = { cin, hin, win, hout, wout, kh, kw, ph, pw, count };
+    return dispatch(c, c->pipe_col2im, gimg, NULL, NULL, gx, NULL, &p, sizeof(p), (count + 255) / 256, 1, 1);
+}
+typedef struct { uint32_t count; uint32_t hw; } bias_push_t;
+lecnn_status vk_dispatch_reduce_bias_grad(vk_ctx* c, vk_buffer* gout, vk_buffer* gb, uint32_t cout, uint32_t hw) {
+    if (!c->pipe_gbias) return LECNN_ERR_UNSUPPORTED;
+    bias_push_t p = { cout, hw };
+    return dispatch(c, c->pipe_gbias, gout, NULL, NULL, gb, NULL, &p, sizeof(p), (cout + 63) / 64, 1, 1);
+}
 typedef struct { uint32_t count; } convert_push_t;
 lecnn_status vk_dispatch_convert_f32_to_f16(vk_ctx* c, vk_buffer* in, vk_buffer* out, uint64_t count) {
     if (!c->pipe_convert32) return LECNN_ERR_UNSUPPORTED;
@@ -451,7 +486,6 @@ lecnn_status vk_dispatch_clamp(vk_ctx* c, vk_buffer* buf, uint64_t count, float 
     clamp_push_t p = { (uint32_t)count, lo, hi };
     return dispatch(c, c->pipe_clamp, buf, NULL, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
-typedef struct { uint32_t count; uint32_t hw; } bias_push_t;
 lecnn_status vk_dispatch_bias_add(vk_ctx* c, vk_buffer* data, vk_buffer* bias, uint64_t count, uint32_t hw) {
     bias_push_t p = { (uint32_t)count, hw };
     return dispatch(c, c->pipe_bias, data, bias, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
@@ -599,6 +633,12 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     if (has_coop) c->pipe_gemm_int4 = make_pipeline(c, gemm_int4_coop_tiled64_comp_spv, sizeof(gemm_int4_coop_tiled64_comp_spv) / 4);
     if (has_coop && has_fp16) c->pipe_conv_gemm_f16 = make_pipeline(c, gemm_conv_f16_tiled64_comp_spv, sizeof(gemm_conv_f16_tiled64_comp_spv) / 4);
     if (has_coop) c->pipe_conv_gemm_int4 = make_pipeline(c, gemm_int4_conv_tiled64_comp_spv, sizeof(gemm_int4_conv_tiled64_comp_spv) / 4);
+    if (has_coop && has_fp16) {
+        c->pipe_gradw = make_pipeline(c, gradw_gemm_f16_tiled64_comp_spv, sizeof(gradw_gemm_f16_tiled64_comp_spv) / 4);
+        c->pipe_gradx = make_pipeline(c, gradx_gemm_f16_tiled64_comp_spv, sizeof(gradx_gemm_f16_tiled64_comp_spv) / 4);
+        c->pipe_col2im = make_pipeline(c, col2im_comp_spv, sizeof(col2im_comp_spv) / 4);
+        c->pipe_gbias = make_pipeline(c, reduce_bias_grad_comp_spv, sizeof(reduce_bias_grad_comp_spv) / 4);
+    }
     if (has_fp16) {
         c->pipe_convert32 = make_pipeline(c, convert_f32_to_f16_comp_spv, sizeof(convert_f32_to_f16_comp_spv) / 4);
         c->pipe_convert16 = make_pipeline(c, convert_f16_to_f32_comp_spv, sizeof(convert_f16_to_f32_comp_spv) / 4);
@@ -641,6 +681,10 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_gemm_int4) vkDestroyPipeline(c->device, c->pipe_gemm_int4, NULL);
     if (c->pipe_conv_gemm_f16) vkDestroyPipeline(c->device, c->pipe_conv_gemm_f16, NULL);
     if (c->pipe_conv_gemm_int4) vkDestroyPipeline(c->device, c->pipe_conv_gemm_int4, NULL);
+    if (c->pipe_gradw) vkDestroyPipeline(c->device, c->pipe_gradw, NULL);
+    if (c->pipe_gradx) vkDestroyPipeline(c->device, c->pipe_gradx, NULL);
+    if (c->pipe_col2im) vkDestroyPipeline(c->device, c->pipe_col2im, NULL);
+    if (c->pipe_gbias) vkDestroyPipeline(c->device, c->pipe_gbias, NULL);
     if (c->pipe_convert32) vkDestroyPipeline(c->device, c->pipe_convert32, NULL);
     if (c->pipe_convert16) vkDestroyPipeline(c->device, c->pipe_convert16, NULL);
     if (c->pipe_dequant) vkDestroyPipeline(c->device, c->pipe_dequant, NULL);

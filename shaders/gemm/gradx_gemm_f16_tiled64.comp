@@ -1,0 +1,72 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+/* grad-im2col GEMM: G[ktot, HWout] = W^T[ktot, cout] x Gout[cout, HWout].
+ * A tile loads W transposed (element (k,oc) = W[oc,k]). B = Gout contiguous.
+ * Output is the im2col-shaped gradient consumed by the col2im kernel.
+ * Requires ktot%64==0, HWout%64==0, cout%64==0. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { float16_t w_data[]; };
+layout(set = 0, binding = 1) readonly buffer Gout { float16_t go_data[]; };
+layout(set = 0, binding = 3) buffer GBuf { float g_data[]; };
+layout(push_constant) uniform Push { uint ktot, hwout, cout; } p;
+
+shared float16_t As[64 * 72];
+shared float16_t Bs[64 * 72];
+
+void load_tile(uint m0, uint n0, uint k0) {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint idx = tid; idx < 4096u; idx += 256u) {
+        uint kk = idx >> 6;          /* ktot row within tile */
+        uint oc = idx & 63u;         /* cout within tile */
+        As[kk * 72u + oc] = w_data[(k0 + oc) * p.ktot + m0 + kk];
+    }
+    for (uint idx = tid; idx < 4096u; idx += 256u) {
+        uint oc = idx >> 6;
+        uint n = idx & 63u;
+        Bs[oc * 72u + n] = go_data[(k0 + oc) * p.hwout + n0 + n];
+    }
+}
+
+void main() {
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint n0 = gl_WorkGroupID.y * 64u;
+    uint sub = gl_LocalInvocationID.x / gl_SubgroupSize;
+    uint sm = (sub >> 1) * 32u;
+    uint sn = (sub & 1u) * 32u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11;
+    for (int i = 0; i < acc00.length(); i++) { acc00[i] = 0.0; acc01[i] = 0.0; acc10[i] = 0.0; acc11[i] = 0.0; }
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Af;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> Bf;
+
+    uint nsteps = p.cout >> 6;
+    for (uint step = 0; step < nsteps; step++) {
+        load_tile(m0, n0, step * 64u);
+        barrier();
+        for (uint kk = 0; kk < 64u; kk += 16u) {
+            coopMatLoad(Af, As, sm * 72u + kk, 72u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(Bf, Bs, kk * 72u + sn, 72u, gl_CooperativeMatrixLayoutRowMajor);
+            acc00 = coopMatMulAdd(Af, Bf, acc00);
+            coopMatLoad(Bf, Bs, kk * 72u + sn + 16u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+            acc01 = coopMatMulAdd(Af, Bf, acc01);
+
+            coopMatLoad(Af, As, (sm + 16u) * 72u + kk, 72u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(Bf, Bs, kk * 72u + sn, 72u, gl_CooperativeMatrixLayoutRowMajor);
+            acc10 = coopMatMulAdd(Af, Bf, acc10);
+            coopMatLoad(Bf, Bs, kk * 72u + sn + 16u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+            acc11 = coopMatMulAdd(Af, Bf, acc11);
+        }
+        barrier();
+    }
+    coopMatStore(acc00, g_data, m0 * p.hwout + sm * p.hwout + n0 + sn, p.hwout, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc01, g_data, m0 * p.hwout + sm * p.hwout + n0 + sn + 16u, p.hwout, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc10, g_data, m0 * p.hwout + (sm + 16u) * p.hwout + n0 + sn, p.hwout, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc11, g_data, m0 * p.hwout + (sm + 16u) * p.hwout + n0 + sn + 16u, p.hwout, gl_CooperativeMatrixLayoutRowMajor);
+}

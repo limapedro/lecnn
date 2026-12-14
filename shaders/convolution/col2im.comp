@@ -1,0 +1,28 @@
+#version 450
+/* grad_X[cin,Hin,Win] = col2im(G_im2col[ktot, HWout]) with scatter-add
+ * expressed as gather: each input element sums its kh*kw contributions. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer G { float g_data[]; };
+layout(set = 0, binding = 3) buffer GX { float gx_data[]; };
+layout(push_constant) uniform Push {
+    uint cin, hin, win, hout, wout, kh, kw;
+    int pad_h, pad_w;
+    uint count;
+} p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.count) return;
+    uint ix = idx % p.win;
+    uint iy = (idx / p.win) % p.hin;
+    uint ic = idx / (p.hin * p.win);
+    float acc = 0.0;
+    for (uint ky = 0; ky < p.kh; ky++)
+    for (uint kx = 0; kx < p.kw; kx++) {
+        int oy = int(iy) + p.pad_h - int(ky);
+        int ox = int(ix) + p.pad_w - int(kx);
+        if (oy < 0 || ox < 0 || oy >= int(p.hout) || ox >= int(p.wout)) continue;
+        uint k = (ic * p.kh + ky) * p.kw + kx;
+        acc += g_data[k * p.hout * p.wout + uint(oy) * p.wout + uint(ox)];
+    }
+    gx_data[idx] = acc;
+}

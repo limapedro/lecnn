@@ -945,6 +945,71 @@ int main(void) {
         lecnn_graph_destroy(G);
         lecnn_graph_destroy(D);
     }
+    /* 22. GPU FP16 conv backward: one trainer step CPU vs Vulkan must agree */
+    {
+        lecnn_graph* gcpu = NULL; lecnn_graph* gvk = NULL;
+        lecnn_trainer* trc = NULL; lecnn_trainer* trv = NULL;
+        lecnn_tensor tgt; memset(&tgt, 0, sizeof(tgt));
+        lecnn_tensor_create(&tgt, LECNN_F32, 4, (int64_t[]){1, 64, 16, 16});
+        uint32_t tsd = 131; lecnn_tensor_fill_random(&tgt, 0.3f, &tsd);
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 64, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_F16, 4, ish);
+            uint32_t sd = 137;
+            {
+                int64_t n = lecnn_tensor_numel(&g->slots[in]);
+                uint16_t* h = (uint16_t*)g->slots[in].data;
+                for (int64_t i = 0; i < n; i++) {
+                    sd = sd * 1664525u + 1013904223u;
+                    float u = (float)((sd >> 8) & 0xFFFFFFu) / 16777216.0f;
+                    h[i] = lecnn_float_to_half((u * 2.0f - 1.0f) * 0.3f);
+                }
+            }
+            g->input_slot = in;
+            int64_t ws[4] = {64, 64, 3, 3};
+            uint32_t wi = lecnn_graph_add_weight(g, LECNN_F16, 4, ws);
+            {
+                lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+                lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+                uint32_t s2 = 139; lecnn_tensor_fill_random(&wf, 0.05f, &s2);
+                uint16_t* h = (uint16_t*)g->slots[wi].data;
+                int64_t n = lecnn_tensor_numel(&wf);
+                for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(wf.data[i]);
+                lecnn_tensor_release(&wf);
+            }
+            int64_t bs[4] = {64, 1, 1, 1};
+            uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = wi; nd.bias = bi; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 1; nd.groups = 1; nd.relu = 1;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_trainer* tr = lecnn_trainer_create(g, 0.01f, 0.0f);
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status cst = lecnn_context_create(&ctx, be);
+            if (pass == 1 && (cst != LECNN_OK || !tr)) { printf("SKIP: GPU backward Vulkan unavailable\n"); lecnn_graph_destroy(g); lecnn_trainer_destroy(tr); g = NULL; break; }
+            float loss = lecnn_trainer_step(tr, ctx, &tgt);
+            printf("[pass %d] one-step loss=%.6f gpu=%.3fms\n", pass, loss, lecnn_context_last_gpu_ms(ctx));
+            /* forward again to compare updated outputs */
+            lecnn_graph_execute(ctx, g);
+            lecnn_context_destroy(ctx);
+            if (pass == 0) { gcpu = g; trc = tr; } else { gvk = g; trv = tr; }
+        }
+        if (gcpu && gvk) {
+            double d = maxdiff(&gcpu->slots[gcpu->output_slot], &gvk->slots[gvk->output_slot]);
+            printf("  GPU-backward one-step output agreement diff = %g\n", d);
+            CHECK(d < 5e-3, "GPU FP16 backward matches CPU backward (one-step output agreement)");
+        }
+        lecnn_trainer_destroy(trc); lecnn_trainer_destroy(trv);
+        if (gcpu) lecnn_graph_destroy(gcpu);
+        if (gvk) lecnn_graph_destroy(gvk);
+        lecnn_tensor_release(&tgt);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);
