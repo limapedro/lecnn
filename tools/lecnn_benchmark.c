@@ -4,6 +4,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+/* (sqrtf used below) */
 /* Single-conv benchmark: 1x64x128x128 <- 3x3 conv (dense + depthwise), CPU vs Vulkan.
  * Usage: lecnn_benchmark [--iters 20] */
 static lecnn_status run_once(lecnn_backend_kind be, int iters, double* avg_ms, int depthwise) {
@@ -371,6 +372,76 @@ static lecnn_status run_int4_1x1_k(int iters, double* avg_ms, int ksize) {
     lecnn_graph_destroy(g);
     return st;
 }
+/* End-to-end FP16 ESPCN (720p -> 2880p): F32 input, F16 activations between
+ * convs (executor converts), PixelShuffle out. Compare: torch FP16 ESPCN
+ * measured 8.08 ms GPU-only (benchmarks/compare_pytorch.py). */
+static uint32_t add_f16_weight(lecnn_graph* g, uint32_t cin, uint32_t cout, uint32_t k, uint32_t* seed) {
+    int64_t ws[4] = { (int64_t)cout, (int64_t)cin, (int64_t)k, (int64_t)k };
+    uint32_t wi = lecnn_graph_add_weight(g, LECNN_F16, 4, ws);
+    lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+    lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+    float fan = sqrtf(2.0f / (float)(cin * k * k));
+    lecnn_tensor_fill_random(&wf, fan, seed);
+    uint16_t* h = (uint16_t*)g->slots[wi].data;
+    int64_t n = lecnn_tensor_numel(&wf);
+    for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(wf.data[i]);
+    lecnn_tensor_release(&wf);
+    return wi;
+}
+static lecnn_status run_espcn_fp16(int64_t W, int64_t H, int iters) {
+    lecnn_graph* g = lecnn_graph_create();
+    uint32_t in = lecnn_graph_add_slot(g);
+    int64_t ish[4] = { 1, 3, H, W };
+    lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+    for (int64_t c = 0; c < 3; c++)
+        for (int64_t y = 0; y < H; y++)
+            for (int64_t x = 0; x < W; x++)
+                g->slots[in].data[((c * H) + y) * W + x] = (float)(x % 256) / 255.0f * 0.5f + (float)(y % 256) / 255.0f * 0.25f;
+    g->input_slot = in;
+    uint32_t seed = 12345, cur = in;
+    const struct { uint32_t cin, cout, k; int out_f16; } layers[3] = {
+        { 3, 64, 5, 1 }, { 64, 32, 3, 1 }, { 32, 48, 3, 0 }
+    };
+    for (int li = 0; li < 3; li++) {
+        uint32_t wi = add_f16_weight(g, layers[li].cin, layers[li].cout, layers[li].k, &seed);
+        int64_t bs[4] = { (int64_t)layers[li].cout, 1, 1, 1 };
+        uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+        uint32_t o = lecnn_graph_add_slot(g);
+        if (layers[li].out_f16) g->slots[o].dtype = LECNN_F16;
+        lecnn_node nd; memset(&nd, 0, sizeof(nd));
+        nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = cur;
+        nd.weight = wi; nd.bias = bi; nd.output = o;
+        nd.stride_h = nd.stride_w = 1;
+        nd.pad_h = nd.pad_w = (int32_t)(layers[li].k / 2);
+        nd.groups = 1; nd.relu = li < 2 ? 1 : 0;
+        lecnn_graph_add_node(g, &nd);
+        cur = o;
+    }
+    {
+        uint32_t o = lecnn_graph_add_slot(g);
+        lecnn_node nd; memset(&nd, 0, sizeof(nd));
+        nd.op = LECNN_OP_PIXELSHUFFLE; nd.input_count = 1; nd.inputs[0] = cur;
+        nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.upscale = 4;
+        lecnn_graph_add_node(g, &nd);
+        cur = o;
+    }
+    g->output_slot = cur;
+    lecnn_context* ctx = NULL;
+    lecnn_status st = lecnn_context_create(&ctx, LECNN_BACKEND_VULKAN);
+    if (st) { lecnn_graph_destroy(g); return st; }
+    double tot = 0;
+    for (int i = 0; i < iters; i++) {
+        st = lecnn_graph_execute(ctx, g);
+        if (st) break;
+        tot += lecnn_context_last_execute_ms(ctx);
+    }
+    printf("espcn-fp16 %lldx%lld->%lldx%lld: avg %.2f ms/iter (wall) gpu=%.2f ms\n",
+           (long long)W, (long long)H, (long long)W * 4, (long long)H * 4,
+           iters ? tot / iters : 0, lecnn_context_last_gpu_ms(ctx));
+    lecnn_context_destroy(ctx);
+    lecnn_graph_destroy(g);
+    return st;
+}
 int main(int argc, char** argv) {
     int iters = 20;
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--iters")) iters = atoi(argv[i + 1]);
@@ -393,6 +464,8 @@ int main(int argc, char** argv) {
     if (run_f16_3x3(iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_int4_1x1_k(iters, &b, 1) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_int4_1x1_k(iters, &b, 3) != LECNN_OK) printf("Vulkan unavailable.\n");
+    printf("-- ESPCN end-to-end FP16 --\n");
+    if (run_espcn_fp16(1280, 720, iters > 3 ? 3 : iters) != LECNN_OK) printf("Vulkan unavailable.\n");
 #ifdef LECNN_WITH_VULKAN
     printf("-- cooperative-matrix FP16 GEMM (prototype) --\n");
     run_coop_gemm();
