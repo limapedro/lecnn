@@ -48,8 +48,49 @@ int main(int argc, char** argv) {
     const char* out_path = args(argc, argv, "--out", NULL);
     int64_t LW = W / scale, LH = H / scale;
 
+    int fp16 = argi(argc, argv, "--fp16", 0) != 0;
     lecnn_graph* g = NULL;
-    if (lecnn_model_build_espcn(&g, (uint32_t)scale, 32, 16, 42) != LECNN_OK) { printf("build failed\n"); return 1; }
+    if (fp16) {
+        /* Manual ESPCN with FP16 weight slots (trainer keeps FP32 masters and
+         * packs FP16 compute weights each step; Vulkan backend required for
+         * the FP16 kernels, CPU backend dequantizes in the oracle path). */
+        g = lecnn_graph_create();
+        uint32_t in = lecnn_graph_add_slot(g);
+        int64_t ish0[4] = { 1, 3, 1, 1 };
+        lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish0);
+        g->input_slot = in;
+        uint32_t cur = in, seed = 42;
+        const struct { uint32_t cin, cout, k, relu; } ls[3] = {
+            { 3, 32, 5, 1 }, { 32, 16, 3, 1 }, { 16, (uint32_t)(3 * scale * scale), 3, 0 }
+        };
+        for (int li = 0; li < 3; li++) {
+            int64_t ws[4] = { (int64_t)ls[li].cout, (int64_t)ls[li].cin, (int64_t)ls[li].k, (int64_t)ls[li].k };
+            uint32_t wi = lecnn_graph_add_weight(g, LECNN_F16, 4, ws);
+            lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+            lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+            lecnn_tensor_fill_random(&wf, sqrtf(2.0f / (float)(ls[li].cin * ls[li].k * ls[li].k)), &seed);
+            uint16_t* h = (uint16_t*)g->slots[wi].data;
+            int64_t n = lecnn_tensor_numel(&wf);
+            for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(wf.data[i]);
+            lecnn_tensor_release(&wf);
+            int64_t bs[4] = { (int64_t)ls[li].cout, 1, 1, 1 };
+            uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = cur;
+            nd.weight = wi; nd.bias = bi; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = (int32_t)(ls[li].k / 2);
+            nd.groups = 1; nd.relu = ls[li].relu;
+            lecnn_graph_add_node(g, &nd);
+            cur = o;
+        }
+        uint32_t o = lecnn_graph_add_slot(g);
+        lecnn_node nd; memset(&nd, 0, sizeof(nd));
+        nd.op = LECNN_OP_PIXELSHUFFLE; nd.input_count = 1; nd.inputs[0] = cur;
+        nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.upscale = (uint32_t)scale;
+        lecnn_graph_add_node(g, &nd);
+        g->output_slot = o;
+    } else if (lecnn_model_build_espcn(&g, (uint32_t)scale, 32, 16, 42) != LECNN_OK) { printf("build failed\n"); return 1; }
     lecnn_tensor* in = &g->slots[g->input_slot];
     int64_t ish[4] = { 1, 3, LH, LW };
     lecnn_tensor_resize(in, 4, ish);
