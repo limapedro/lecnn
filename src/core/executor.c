@@ -7,9 +7,6 @@
 #ifdef LECNN_WITH_VULKAN
 #include "vk_backend_internal.h"
 #endif
-#ifdef LECNN_WITH_ROCM
-#include "rocm_backend_internal.h"
-#endif
 
 static double now_ms(void) {
     struct timespec ts;
@@ -35,13 +32,6 @@ lecnn_status lecnn_context_create(lecnn_context** out, lecnn_backend_kind backen
 #else
         free(ctx); return LECNN_ERR_BACKEND;
 #endif
-    } else if (backend == LECNN_BACKEND_ROCM) {
-#ifdef LECNN_WITH_ROCM
-        ctx->rocm = rocm_create_ctx(ctx->device_name, sizeof(ctx->device_name));
-        if (!ctx->rocm) { free(ctx); return LECNN_ERR_BACKEND; }
-#else
-        free(ctx); return LECNN_ERR_BACKEND;
-#endif
     } else {
         snprintf(ctx->device_name, sizeof(ctx->device_name), "CPU reference");
     }
@@ -52,9 +42,6 @@ void lecnn_context_destroy(lecnn_context* ctx) {
     if (!ctx) return;
 #ifdef LECNN_WITH_VULKAN
     if (ctx->vk) vk_destroy_ctx((vk_ctx*)ctx->vk);
-#endif
-#ifdef LECNN_WITH_ROCM
-    if (ctx->rocm) rocm_destroy_ctx((rocm_ctx*)ctx->rocm);
 #endif
     free(ctx);
 }
@@ -99,20 +86,6 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
     }
     return LECNN_ERR_UNSUPPORTED;
 }
-#ifdef LECNN_WITH_ROCM
-static hip_buffer_t* rocm_upload_weight(rocm_ctx* rc, lecnn_tensor* t) {
-    hip_buffer_t* b = (hip_buffer_t*)t->device_buffer;
-    if (b && t->device_version == t->version && b->size == t->size_bytes) return b;
-    if (!b || b->size != t->size_bytes) {
-        if (b) rocm_buffer_release(rc, b);
-        b = rocm_buffer_acquire(rc, t->size_bytes);
-        t->device_buffer = b;
-    }
-    if (!b || rocm_upload(rc, b, t->data, t->size_bytes) != LECNN_OK) return NULL;
-    t->device_version = t->version;
-    return b;
-}
-#endif
 #ifdef LECNN_WITH_VULKAN
 /* Upload-if-stale helper for weight/bias slots: reuses the cached device
  * buffer when the tensor version is unchanged, re-uploads after mark_dirty. */
@@ -177,181 +150,9 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
     /* ensure input dtype F32 host data exists */
     for (uint32_t i = 0; i < graph->node_count; i++) {
         lecnn_node* nd = &graph->nodes[i];
-        lecnn_status st = infer(graph, nd, ctx->backend != LECNN_BACKEND_CPU);
+        lecnn_status st = infer(graph, nd, ctx->backend == LECNN_BACKEND_VULKAN);
         if (st != LECNN_OK) { ctx->last_execute_ms = now_ms() - t0; return st; }
     }
-#ifdef LECNN_WITH_ROCM
-    if (ctx->backend == LECNN_BACKEND_ROCM) {
-        rocm_ctx* rc = (rocm_ctx*)ctx->rocm;
-        lecnn_tensor* inp = &graph->slots[graph->input_slot];
-        hip_buffer_t* inbuf = (hip_buffer_t*)inp->device_buffer;
-        if (!inbuf || inbuf->size != inp->size_bytes) {
-            if (inbuf) rocm_buffer_release(rc, inbuf);
-            inbuf = rocm_buffer_acquire(rc, inp->size_bytes);
-            if (!inbuf) return LECNN_ERR_BACKEND;
-            inp->device_buffer = inbuf;
-        }
-        if (rocm_upload(rc, inbuf, inp->data, inp->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-        rocm_timing_start(rc);
-        for (uint32_t i = 0; i < graph->node_count; i++) {
-            lecnn_node* nd = &graph->nodes[i];
-            lecnn_tensor* in = &graph->slots[nd->inputs[0]];
-            lecnn_tensor* out = &graph->slots[nd->output];
-            hip_buffer_t* outbuf = (hip_buffer_t*)out->device_buffer;
-            if (!outbuf || outbuf->size != out->size_bytes) {
-                if (outbuf) rocm_buffer_release(rc, outbuf);
-                outbuf = rocm_buffer_acquire(rc, out->size_bytes);
-                out->device_buffer = outbuf;
-            }
-            hip_buffer_t* inbuf2 = (hip_buffer_t*)in->device_buffer;
-            if (!outbuf || !inbuf2) return LECNN_ERR_BACKEND;
-            lecnn_status st = LECNN_OK;
-            switch (nd->op) {
-                case LECNN_OP_CONV2D: { /* FP16 rocWMMA implicit GEMM if eligible, else CPU fallback */
-                    lecnn_tensor* w = &graph->slots[nd->weight];
-                    if (w->dtype == LECNN_F16 && nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
-                        in->shape[0] == 1 && out->dtype == LECNN_F32 && nd->bias != UINT32_MAX &&
-                        (in->dtype == LECNN_F16 || in->dtype == LECNN_F32)) {
-                        hip_buffer_t* xbuf = inbuf2;
-                        hip_buffer_t* scr = NULL;
-                        lecnn_status gst = LECNN_OK;
-                        if (in->dtype == LECNN_F32) {
-                            scr = rocm_buffer_acquire(rc, (size_t)lecnn_tensor_numel(in) * 2);
-                            if (!scr || rocm_dispatch_convert_f32_to_f16(rc, inbuf2, scr, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) gst = LECNN_ERR_BACKEND;
-                            else xbuf = scr;
-                        }
-                        hip_buffer_t* wbuf = NULL;
-                        hip_buffer_t* bbuf = NULL;
-                        if (gst == LECNN_OK) {
-                            wbuf = rocm_upload_weight(rc, w);
-                            bbuf = rocm_upload_weight(rc, &graph->slots[nd->bias]);
-                            if (!wbuf || !bbuf) gst = LECNN_ERR_BACKEND;
-                        }
-                        if (gst == LECNN_OK) {
-                            gst = rocm_dispatch_conv_gemm_f16(rc, wbuf, xbuf, outbuf,
-                                (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
-                                (uint32_t)out->shape[2], (uint32_t)out->shape[3],
-                                (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
-                                nd->pad_h, nd->pad_w);
-                            if (gst == LECNN_OK)
-                                gst = rocm_dispatch_bias_add(rc, outbuf, bbuf, (uint64_t)lecnn_tensor_numel(out),
-                                                             (uint32_t)(out->shape[2] * out->shape[3]));
-                            if (gst == LECNN_OK && nd->relu)
-                                gst = rocm_dispatch_relu(rc, outbuf, (uint64_t)lecnn_tensor_numel(out), 0.0f);
-                        }
-                        if (scr) rocm_buffer_release(rc, scr);
-                        if (gst == LECNN_OK) break;
-                        if (gst != LECNN_ERR_UNSUPPORTED) { ctx->last_execute_ms = now_ms() - t0; return gst; }
-                        /* UNSUPPORTED: fall through to CPU fallback below */
-                    }
-                    /* CPU fallback for ROCm conv */
-                    if (!in->data) in->data = (float*)calloc(1, in->size_bytes ? in->size_bytes : 4);
-                    st = rocm_download(rc, inbuf2, in->data, in->size_bytes);
-                    if (st == LECNN_OK) {
-                        lecnn_tensor fin, fw, fo;
-                        memset(&fin, 0, sizeof(fin)); memset(&fw, 0, sizeof(fw)); memset(&fo, 0, sizeof(fo));
-                        const lecnn_tensor* bb = nd->bias != UINT32_MAX ? &graph->slots[nd->bias] : NULL;
-                        if (w->dtype == LECNN_I4) {
-                            st = tensor_to_f32(in, &fin);
-                            if (!st) st = lecnn_tensor_create(&fw, LECNN_F32, w->dims, w->shape);
-                            if (!st) {
-                                lecnn_dequantize_int4_per_channel((const uint8_t*)w->data, lecnn_tensor_numel(w),
-                                                                  (uint32_t)w->shape[0], w->scales, fw.data);
-                                st = lecnn_cpu_conv2d(&fin, &fw, bb, &fo, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
-                            }
-                        } else {
-                            st = tensor_to_f32(in, &fin);
-                            if (!st) st = tensor_to_f32(w, &fw);
-                            if (!st) st = lecnn_cpu_conv2d(&fin, &fw, bb, &fo, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
-                        }
-                        if (!st) { f32_write_to_tensor(fo.data, out); st = rocm_upload(rc, outbuf, out->data, out->size_bytes); }
-                        lecnn_tensor_release(&fin); lecnn_tensor_release(&fw); lecnn_tensor_release(&fo);
-                    }
-                    break;
-                }
-                case LECNN_OP_RELU: case LECNN_OP_LEAKY_RELU: case LECNN_OP_CLAMP: {
-                    hip_buffer_t* tgt = outbuf;
-                    if (in != out) st = rocm_dispatch_copy_bytes(rc, outbuf, 0, inbuf2, 0, in->size_bytes);
-                    else tgt = inbuf2;
-                    if (st == LECNN_OK) {
-                        if (nd->op == LECNN_OP_CLAMP) st = rocm_dispatch_clamp(rc, tgt, (uint64_t)lecnn_tensor_numel(out), nd->alpha, nd->beta);
-                        else st = rocm_dispatch_relu(rc, tgt, (uint64_t)lecnn_tensor_numel(out),
-                                                     nd->op == LECNN_OP_LEAKY_RELU ? nd->alpha : 0.0f);
-                    }
-                    break;
-                }
-                case LECNN_OP_ADD: case LECNN_OP_MUL: {
-                    lecnn_tensor* bt = &graph->slots[nd->inputs[1]];
-                    hip_buffer_t* bbuf = (hip_buffer_t*)bt->device_buffer;
-                    if (!bbuf && (bt->flags & LECNN_TENSOR_WEIGHT)) {
-                        bbuf = rocm_buffer_acquire(rc, bt->size_bytes);
-                        if (bbuf && rocm_upload(rc, bbuf, bt->data, bt->size_bytes) == LECNN_OK) bt->device_buffer = bbuf;
-                        else bbuf = NULL;
-                    }
-                    if (!bbuf) { st = LECNN_ERR_BACKEND; break; }
-                    st = nd->op == LECNN_OP_ADD
-                        ? rocm_dispatch_add(rc, inbuf2, bbuf, outbuf, (uint64_t)lecnn_tensor_numel(out))
-                        : rocm_dispatch_mul(rc, inbuf2, bbuf, outbuf, (uint64_t)lecnn_tensor_numel(out));
-                    break;
-                }
-                case LECNN_OP_PIXELSHUFFLE:
-                    st = rocm_dispatch_pixelshuffle(rc, inbuf2, outbuf, (uint32_t)in->shape[0], (uint32_t)in->shape[1],
-                                                    (uint32_t)in->shape[2], (uint32_t)in->shape[3], nd->upscale);
-                    break;
-                case LECNN_OP_CONCAT: {
-                    lecnn_tensor* bt = &graph->slots[nd->inputs[1]];
-                    hip_buffer_t* bbufc = (hip_buffer_t*)bt->device_buffer;
-                    if (!bbufc || in->dtype != bt->dtype) { st = LECNN_ERR_BACKEND; break; }
-                    size_t esz = lecnn_dtype_size(in->dtype);
-                    int64_t H = in->shape[2], W = in->shape[3];
-                    int64_t Ca = in->shape[1], Cb = bt->shape[1], Co = Ca + Cb;
-                    for (int64_t n = 0; n < in->shape[0] && st == LECNN_OK; n++) {
-                        st = rocm_dispatch_copy_bytes(rc, outbuf, (size_t)(n * Co * H * W) * esz, inbuf2,
-                                                      (size_t)(n * Ca * H * W) * esz, (size_t)(Ca * H * W) * esz);
-                        if (st == LECNN_OK)
-                            st = rocm_dispatch_copy_bytes(rc, outbuf, (size_t)(n * Co * H * W + Ca * H * W) * esz, bbufc,
-                                                          (size_t)(n * Cb * H * W) * esz, (size_t)(Cb * H * W) * esz);
-                    }
-                    break;
-                }
-                default: st = LECNN_ERR_UNSUPPORTED; break;
-            }
-            if (st != LECNN_OK) { ctx->last_execute_ms = now_ms() - t0; return st; }
-            if (!save_acts) {
-                for (uint32_t k = 0; k < nd->input_count; k++) {
-                    uint32_t s = nd->inputs[k];
-                    if (s == graph->output_slot || (graph->slots[s].flags & LECNN_TENSOR_WEIGHT)) continue;
-                    if (last_use(graph, s) == i && s != nd->output) {
-                        if (graph->slots[s].device_buffer) rocm_buffer_release(rc, (hip_buffer_t*)graph->slots[s].device_buffer);
-                        graph->slots[s].device_buffer = NULL;
-                        if (s != graph->input_slot) { free(graph->slots[s].data); graph->slots[s].data = NULL; }
-                    }
-                }
-            }
-        }
-        if (save_acts) {
-            for (uint32_t si = 0; si < graph->slot_count; si++) {
-                lecnn_tensor* sl = &graph->slots[si];
-                if (sl->flags & LECNN_TENSOR_WEIGHT) continue;
-                hip_buffer_t* bb = (hip_buffer_t*)sl->device_buffer;
-                if (!bb || sl->dims == 0) continue;
-                if (!sl->data) sl->data = (float*)calloc(1, sl->size_bytes ? sl->size_bytes : 4);
-                if (!sl->data || rocm_download(rc, bb, sl->data, sl->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-            }
-        }
-        if (rocm_timing_stop(rc) != LECNN_OK) return LECNN_ERR_BACKEND;
-        ctx->last_gpu_ms = rocm_last_gpu_ms(rc);
-        lecnn_tensor* out = &graph->slots[graph->output_slot];
-        if (!save_acts) {
-            if (!out->data) out->data = (float*)calloc(1, out->size_bytes ? out->size_bytes : 4);
-            if (!out->data || rocm_download(rc, (hip_buffer_t*)out->device_buffer, out->data, out->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
-            rocm_buffer_release(rc, (hip_buffer_t*)out->device_buffer);
-            out->device_buffer = NULL;
-        }
-        ctx->last_execute_ms = now_ms() - t0;
-        return LECNN_OK;
-    }
-#endif
 #ifdef LECNN_WITH_VULKAN
     if (ctx->backend == LECNN_BACKEND_VULKAN) {
         vk_ctx* vk = (vk_ctx*)ctx->vk;

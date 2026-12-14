@@ -9,7 +9,6 @@ extern "C" {
 typedef enum lecnn_backend_kind {
     LECNN_BACKEND_CPU = 0,
     LECNN_BACKEND_VULKAN = 1,
-    LECNN_BACKEND_ROCM = 2,
 } lecnn_backend_kind;
 
 typedef struct lecnn_context lecnn_context;

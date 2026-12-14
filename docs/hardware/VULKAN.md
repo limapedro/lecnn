@@ -95,6 +95,18 @@ coop-matrix implicit-GEMM conv kernel should chase (scaled to Navi 33).
   torch works (28–31 TFLOPS FP16 / 2.2 TFLOPS FP32 at 8192³ — see
   `benchmarks/rocm_ceiling.py`).
 
+## Strategy note: Vulkan-only codebase, ROCm as study reference
+
+LeCNN ships **Vulkan only** (CPU reference backend aside). ROCm/hipBLASLt/rocWMMA
+numbers in this repo (`benchmarks/rocm_ceiling.py`, `benchmarks/hip_wmma_tput.cpp`)
+are *study references* — they tell us what the silicon can do (e.g. wave32 WMMA
+issue rate ≈ 38 TFLOPS) so Vulkan kernel work has a target. Findings are then
+ported back into Vulkan kernels (cooperative-matrix GEMMs, tiled implicit GEMMs)
+using Vulkan extensions (`VK_KHR_cooperative_matrix`, `shaderFloat16Int8`)
+rather than shipping a second runtime. (An experimental ROCm backend was tried
+and removed for exactly this reason; its one durable lesson — wave32 vs the
+AMD Vulkan driver's wave64 subgroup — is recorded above.)
+
 ## LeCNN kernel roadmap implied by the above
 
 1. ✅ done: tiled shared-memory FP32 direct conv (GPU 1.51 ms on the bench conv;
