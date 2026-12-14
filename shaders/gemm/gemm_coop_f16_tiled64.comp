@@ -10,8 +10,8 @@
  * A:[M,K] row-major f16  B:[K,N] row-major f16  C:[M,N] row-major f32.
  * Requires M%64==0, N%64==0, K%64==0. */
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-layout(set = 0, binding = 0) readonly buffer ABuf { float16_t a_data[]; };
-layout(set = 0, binding = 1) readonly buffer BBuf { float16_t b_data[]; };
+layout(set = 0, binding = 0) readonly buffer ABuf { f16vec4 a_data[]; };
+layout(set = 0, binding = 1) readonly buffer BBuf { f16vec4 b_data[]; };
 layout(set = 0, binding = 3) buffer CBuf { float c_data[]; };
 layout(push_constant) uniform Push { uint M, N, K; } p;
 
@@ -20,15 +20,20 @@ shared float16_t Bs[64 * 72];
 
 void load_tile(uint m0, uint n0, uint k0) {
     uint tid = gl_LocalInvocationID.x; /* 0..255 */
-    for (uint idx = tid; idx < 4096u; idx += 256u) {
-        uint m = idx >> 6;         /* /64 */
-        uint k = idx & 63u;
-        As[m * 72u + k] = a_data[(m0 + m) * p.K + k0 + k];
+    /* vec4 loads: A tile = 64 rows x 16 vec4; B tile = 64 rows x 16 vec4 */
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+        uint m = idx >> 4;
+        uint k4 = idx & 15u;
+        f16vec4 v = a_data[((m0 + m) * p.K + k0) / 4u + k4];
+        uint o = m * 72u + k4 * 4u;
+        As[o] = v.x; As[o + 1u] = v.y; As[o + 2u] = v.z; As[o + 3u] = v.w;
     }
-    for (uint idx = tid; idx < 4096u; idx += 256u) {
-        uint k = idx >> 6;
-        uint n = idx & 63u;
-        Bs[k * 72u + n] = b_data[(k0 + k) * p.N + n0 + n];
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+        uint k = idx >> 4;
+        uint n4 = idx & 15u;
+        f16vec4 v = b_data[((k0 + k) * p.N + n0) / 4u + n4];
+        uint o = k * 72u + n4 * 4u;
+        Bs[o] = v.x; Bs[o + 1u] = v.y; Bs[o + 2u] = v.z; Bs[o + 3u] = v.w;
     }
 }
 
