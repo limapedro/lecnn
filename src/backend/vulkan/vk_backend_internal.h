@@ -56,3 +56,9 @@ lecnn_status vk_dispatch_gemm_int4_coop(vk_ctx* ctx, vk_buffer* packedW, vk_buff
 lecnn_status vk_dispatch_dequant_i32(vk_ctx* ctx, vk_buffer* acc, vk_buffer* wscales, vk_buffer* bias,
                                      vk_buffer* out, uint64_t count, uint32_t hw, float act_scale, uint32_t relu);
 int vk_subgroup_size(vk_ctx* ctx);
+/* Implicit-GEMM FP16 conv (no bias/relu — epilogue via separate kernels):
+ * in/w FP16 [1,Cin,H,W] / [Cout,Ktot], out FP32 [1,Cout,HWout]. Stride 1. */
+lecnn_status vk_dispatch_conv_gemm_f16(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* out,
+                                       uint32_t cin, uint32_t hin, uint32_t win,
+                                       uint32_t cout, uint32_t kh, uint32_t kw,
+                                       int32_t ph, int32_t pw);

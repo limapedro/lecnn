@@ -196,6 +196,37 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
                             break;
                         }
                         if (eligible && nd->bias == UINT32_MAX) return LECNN_ERR_INVALID_ARGUMENT;
+                        /* Implicit-GEMM FP16 conv (any k, stride 1; bias via epilogue kernel). */
+                        if (nd->bias != UINT32_MAX && (nd->groups <= 1) && nd->stride_h == 1 && nd->stride_w == 1 &&
+                            out->dtype == LECNN_F32 && in->shape[0] == 1) {
+                            vk_buffer* wbuf16 = (vk_buffer*)w->device_buffer;
+                            if (!wbuf16) {
+                                wbuf16 = vk_buffer_acquire(vk, w->size_bytes);
+                                if (!wbuf16 || vk_upload(vk, wbuf16, w->data, w->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
+                                w->device_buffer = wbuf16;
+                            }
+                            lecnn_tensor* bt = &graph->slots[nd->bias];
+                            vk_buffer* bbuf16 = (vk_buffer*)bt->device_buffer;
+                            if (!bbuf16) {
+                                bbuf16 = vk_buffer_acquire(vk, bt->size_bytes);
+                                if (!bbuf16 || vk_upload(vk, bbuf16, bt->data, bt->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
+                                bt->device_buffer = bbuf16;
+                            }
+                            lecnn_status gs = vk_dispatch_conv_gemm_f16(vk, inbuf2, wbuf16, outbuf,
+                                (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                                (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
+                                nd->pad_h, nd->pad_w);
+                            if (gs == LECNN_OK) {
+                                uint32_t HWo = (uint32_t)(out->shape[2] * out->shape[3]);
+                                gs = vk_dispatch_bias_add(vk, outbuf, bbuf16, (uint64_t)lecnn_tensor_numel(out), HWo);
+                                if (gs == LECNN_OK && nd->relu)
+                                    gs = vk_dispatch_relu(vk, outbuf, (uint64_t)lecnn_tensor_numel(out), 0.0f);
+                                if (gs != LECNN_OK) return gs;
+                                break;
+                            }
+                            if (gs != LECNN_ERR_UNSUPPORTED) return gs;
+                            /* UNSUPPORTED (shape/subgroup): fall through to tiled FP16. */
+                        }
                         /* Tiled FP16 direct conv (dense stride-1, any k<=5, bias fused in-shader). */
                         if (nd->bias != UINT32_MAX && (nd->groups <= 1) && nd->stride_h == 1 && nd->stride_w == 1 &&
                             w->shape[2] <= 5 && w->shape[3] <= 5 && (w->shape[0] % 4 == 0) && out->dtype == LECNN_F32) {
