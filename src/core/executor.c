@@ -386,22 +386,6 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             if (fs == LECNN_OK) break;
                             if (fs != LECNN_ERR_UNSUPPORTED) return fs;
                         }
-                        int coop_ok = in->dtype == LECNN_I8 && nd->stride_h == 1 && nd->stride_w == 1 &&
-                            (nd->groups <= 1) && in->shape[0] == 1 && in->scales && in->num_scales >= 1;
-                        if (coop_ok) {
-                            uint32_t M8 = (uint32_t)w->shape[0], HW8 = (uint32_t)(out->shape[2] * out->shape[3]);
-                            vk_buffer* scratch = vk_buffer_acquire(vk, (size_t)M8 * HW8 * 4);
-                            if (!scratch) return LECNN_ERR_BACKEND;
-                            lecnn_status gs = vk_dispatch_conv_gemm_int8(vk, wbuf8, cinbuf, scratch,
-                                (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
-                                M8, (uint32_t)w->shape[2], (uint32_t)w->shape[3], nd->pad_h, nd->pad_w);
-                            if (gs == LECNN_OK)
-                                gs = vk_dispatch_dequant_i32(vk, scratch, sbuf8, bbuf8, coutbuf,
-                                                             (uint64_t)lecnn_tensor_numel(out), HW8, in->scales[0], nd->relu);
-                            vk_buffer_release(vk, scratch);
-                            if (gs == LECNN_OK) break;
-                            if (gs != LECNN_ERR_UNSUPPORTED) return gs;
-                        }
                         /* CPU fallback */
                         {
                             lecnn_tensor fin, dw8, fo8;
