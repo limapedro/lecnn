@@ -426,6 +426,15 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             w->device_buffer2 = sbuf8;
                         }
                         if (!bbuf8 || !wbuf8) return LECNN_ERR_BACKEND;
+                        if (in->dtype == LECNN_I8 && nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
+                            in->shape[0] == 1 && in->scales && in->num_scales >= 1) {
+                            lecnn_status fs = vk_dispatch_conv_gemm_int8_fused(vk, wbuf8, cinbuf, sbuf8, bbuf8, coutbuf,
+                                (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                                (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
+                                nd->pad_h, nd->pad_w, in->scales[0], nd->relu);
+                            if (fs == LECNN_OK) break;
+                            if (fs != LECNN_ERR_UNSUPPORTED) return fs;
+                        }
                         int coop_ok = in->dtype == LECNN_I8 && nd->stride_h == 1 && nd->stride_w == 1 &&
                             (nd->groups <= 1) && in->shape[0] == 1 && in->scales && in->num_scales >= 1;
                         if (coop_ok) {
