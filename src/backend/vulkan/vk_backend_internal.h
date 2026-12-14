@@ -78,6 +78,11 @@ lecnn_status vk_dispatch_conv_gemm_int4(vk_ctx* ctx, vk_buffer* packedW, vk_buff
                                         uint32_t cin, uint32_t hin, uint32_t win,
                                         uint32_t cout, uint32_t kh, uint32_t kw,
                                         int32_t ph, int32_t pw);
+/* INT8 implicit-GEMM conv: W int8 [cout,Ktot], act int8 [cin,H,W] -> int32 scratch. */
+lecnn_status vk_dispatch_conv_gemm_int8(vk_ctx* ctx, vk_buffer* w, vk_buffer* act, vk_buffer* outI32,
+                                        uint32_t cin, uint32_t hin, uint32_t win,
+                                        uint32_t cout, uint32_t kh, uint32_t kw,
+                                        int32_t ph, int32_t pw);
 lecnn_status vk_dispatch_dequant_i32(vk_ctx* ctx, vk_buffer* acc, vk_buffer* wscales, vk_buffer* bias,
                                      vk_buffer* out, uint64_t count, uint32_t hw, float act_scale, uint32_t relu);
 int vk_subgroup_size(vk_ctx* ctx);
