@@ -1,0 +1,17 @@
+#version 450
+/* out[i] = act_scale * wscale[oc] * float(acc[i]) + bias[oc], oc = i / hw.
+ * Optional fused ReLU. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer Acc { int acc_data[]; };
+layout(set = 0, binding = 1) readonly buffer WScale { float ws_data[]; };
+layout(set = 0, binding = 2) readonly buffer Bias { float b_data[]; };
+layout(set = 0, binding = 3) buffer Output { float out_data[]; };
+layout(push_constant) uniform Push { uint count; uint hw; float act_scale; uint relu; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    uint oc = i / p.hw;
+    float v = float(acc_data[i]) * (p.act_scale * ws_data[oc]) + b_data[oc];
+    if (p.relu != 0u && v < 0.0) v = 0.0;
+    out_data[i] = v;
+}

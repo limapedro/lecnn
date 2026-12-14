@@ -408,6 +408,94 @@ int main(void) {
         if (fc) lecnn_graph_destroy(fc);
         if (fv) lecnn_graph_destroy(fv);
     }
+    /* 13. INT4 weights x INT8 activations coop-matrix GEMM (1x1): CPU vs Vulkan */
+    {
+        lecnn_graph* ic2 = NULL; lecnn_graph* iv2 = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 64, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_I8, 4, ish);
+            uint32_t sd = 41;
+            {
+                int64_t n = lecnn_tensor_numel(&g->slots[in]);
+                int8_t* q = (int8_t*)g->slots[in].data;
+                for (int64_t i = 0; i < n; i++) {
+                    sd = sd * 1664525u + 1013904223u;
+                    float u = (float)((sd >> 8) & 0xFFFFFFu) / 16777216.0f;
+                    float v = (u * 2.0f - 1.0f) * 0.5f;
+                    long iv = lroundf(v / 0.01f);
+                    if (iv > 127) iv = 127; if (iv < -127) iv = -127;
+                    q[i] = (int8_t)iv;
+                }
+                g->slots[in].scales = (float*)malloc(sizeof(float));
+                g->slots[in].scales[0] = 0.01f;
+                g->slots[in].num_scales = 1;
+                g->slots[in].flags |= LECNN_TENSOR_HAS_SCALES;
+            }
+            g->input_slot = in;
+            int64_t ws[4] = {64, 64, 1, 1};
+            uint32_t wi = lecnn_graph_add_weight(g, LECNN_I4, 4, ws);
+            {
+                lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+                lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+                uint32_t s2 = 43; lecnn_tensor_fill_random(&wf, 0.08f, &s2);
+                g->slots[wi].scales = (float*)malloc(64 * sizeof(float));
+                lecnn_quantize_int4_per_channel(wf.data, lecnn_tensor_numel(&wf), 64,
+                                                (uint8_t*)g->slots[wi].data, g->slots[wi].scales);
+                g->slots[wi].num_scales = 64;
+                g->slots[wi].flags |= LECNN_TENSOR_HAS_SCALES;
+                lecnn_tensor_release(&wf);
+            }
+            int64_t bs[4] = {64, 1, 1, 1};
+            uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = wi; nd.bias = bi; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 0; nd.groups = 1; nd.relu = 1;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: INT4 coop Vulkan unavailable\n"); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "INT4xINT8 CPU runs" : "INT4xINT8 Vulkan coop GEMM runs");
+            if (pass == 1) printf("  (gpu=%.3f ms)\n", lecnn_context_last_gpu_ms(ctx));
+            lecnn_context_destroy(ctx);
+            if (pass == 0) ic2 = g; else iv2 = g;
+        }
+        if (ic2 && iv2) {
+            double d = maxdiff(&ic2->slots[ic2->output_slot], &iv2->slots[iv2->output_slot]);
+            printf("  INT4xINT8 coop CPU-vs-Vulkan max diff = %g\n", d);
+            {
+                lecnn_tensor* co = &ic2->slots[ic2->output_slot];
+                lecnn_tensor* vo = &iv2->slots[iv2->output_slot];
+                int shown = 0;
+                for (int64_t i = 0; i < lecnn_tensor_numel(co) && shown < 8; i++) {
+                    double dd = fabs((double)co->data[i] - vo->data[i]);
+                    if (dd > 2e-3) { printf("    idx %lld (oc=%lld px=%lld): cpu=%.5f vk=%.5f\n",
+                        (long long)i, (long long)(i / 256), (long long)(i % 256), co->data[i], vo->data[i]); shown++; }
+                }
+                printf("    sample oc0px0: cpu=%.5f vk=%.5f | oc63px255: cpu=%.5f vk=%.5f\n",
+                       co->data[0], vo->data[0], co->data[64 * 256 - 1], vo->data[64 * 256 - 1]);
+                for (int probe_oc = 1; probe_oc <= 3; probe_oc++) {
+                    float target = vo->data[probe_oc * 256];
+                    int best = -1; double bd = 1e30;
+                    for (int64_t i = 0; i < lecnn_tensor_numel(co); i++) {
+                        double dd = fabs((double)co->data[i] - target);
+                        if (dd < bd) { bd = dd; best = (int)i; }
+                    }
+                    printf("    vk oc%dpx0=%.5f matches cpu idx %d (oc=%d px=%d) diff=%g\n",
+                           probe_oc, target, best, best / 256, best % 256, bd);
+                }
+            }
+            CHECK(d < 2e-3, "Vulkan INT4xINT8 coop GEMM matches CPU oracle (<2e-3)");
+        }
+        if (ic2) lecnn_graph_destroy(ic2);
+        if (iv2) lecnn_graph_destroy(iv2);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);
