@@ -46,6 +46,7 @@ if(LECNN_WITH_VULKAN)
       "gemm/gemm_coop_f16_tiled64.comp:gemm_coop_f16_tiled64_comp_spv"
       "gemm/gemm_int4_coop_tiled64.comp:gemm_int4_coop_tiled64_comp_spv"
       "gemm/gemm_conv_f16_tiled64.comp:gemm_conv_f16_tiled64_comp_spv"
+      "gemm/gemm_int4_conv_tiled64.comp:gemm_int4_conv_tiled64_comp_spv"
       "elementwise/dequant_i32.comp:dequant_i32_comp_spv"
       "pixelshuffle/pixelshuffle.comp:pixelshuffle_comp_spv"
       "elementwise/relu.comp:relu_comp_spv"

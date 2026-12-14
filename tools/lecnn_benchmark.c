@@ -310,8 +310,8 @@ static lecnn_status run_f16_3x3(int iters, double* avg_ms) {
     lecnn_graph_destroy(g);
     return st;
 }
-/* INT4 weights x INT8 activations 1x1 conv 64->64 @128x128 via coop GEMM. */
-static lecnn_status run_int4_1x1(int iters, double* avg_ms) {
+/* INT4 weights x INT8 activations conv 64->64 @128x128 via coop GEMM (k=1 or 3). */
+static lecnn_status run_int4_1x1_k(int iters, double* avg_ms, int ksize) {
     lecnn_graph* g = lecnn_graph_create();
     uint32_t in = lecnn_graph_add_slot(g);
     int64_t ish[4] = { 1, 64, 128, 128 };
@@ -333,7 +333,7 @@ static lecnn_status run_int4_1x1(int iters, double* avg_ms) {
         g->slots[in].flags |= LECNN_TENSOR_HAS_SCALES;
     }
     g->input_slot = in;
-    int64_t ws[4] = { 64, 64, 1, 1 };
+    int64_t ws[4] = { 64, 64, ksize, ksize };
     uint32_t wi = lecnn_graph_add_weight(g, LECNN_I4, 4, ws);
     {
         lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
@@ -352,7 +352,7 @@ static lecnn_status run_int4_1x1(int iters, double* avg_ms) {
     lecnn_node nd; memset(&nd, 0, sizeof(nd));
     nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
     nd.weight = wi; nd.bias = bi; nd.output = o;
-    nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 0; nd.groups = 1; nd.relu = 1;
+    nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = ksize / 2; nd.groups = 1; nd.relu = 1;
     lecnn_graph_add_node(g, &nd);
     g->output_slot = o;
     lecnn_context* ctx = NULL;
@@ -365,8 +365,8 @@ static lecnn_status run_int4_1x1(int iters, double* avg_ms) {
         tot += lecnn_context_last_execute_ms(ctx);
     }
     *avg_ms = iters ? tot / iters : 0;
-    printf("%-8s %-9s device=%-38s avg %.3f ms/iter (wall) gpu=%.3f ms (INT4xINT8 1x1 conv 64->64 @128x128)\n",
-           "vulkan", "int4i8", lecnn_context_device_name(ctx), *avg_ms, lecnn_context_last_gpu_ms(ctx));
+    printf("%-8s %-9s device=%-38s avg %.3f ms/iter (wall) gpu=%.3f ms (INT4xINT8 %dx%d conv 64->64 @128x128)\n",
+           "vulkan", ksize == 1 ? "int4i8" : "int4i8-3x3", lecnn_context_device_name(ctx), *avg_ms, lecnn_context_last_gpu_ms(ctx), ksize, ksize);
     lecnn_context_destroy(ctx);
     lecnn_graph_destroy(g);
     return st;
@@ -391,7 +391,8 @@ int main(int argc, char** argv) {
     if (run_conv1x1(LECNN_BACKEND_VULKAN, 0, iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_conv1x1(LECNN_BACKEND_VULKAN, 1, iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_f16_3x3(iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
-    if (run_int4_1x1(iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
+    if (run_int4_1x1_k(iters, &b, 1) != LECNN_OK) printf("Vulkan unavailable.\n");
+    if (run_int4_1x1_k(iters, &b, 3) != LECNN_OK) printf("Vulkan unavailable.\n");
 #ifdef LECNN_WITH_VULKAN
     printf("-- cooperative-matrix FP16 GEMM (prototype) --\n");
     run_coop_gemm();

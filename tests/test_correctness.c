@@ -553,6 +553,72 @@ int main(void) {
         if (fc) lecnn_graph_destroy(fc);
         if (fv) lecnn_graph_destroy(fv);
     }
+    /* 15. INT4xINT8 implicit GEMM 3x3: CPU oracle vs Vulkan */
+    {
+        lecnn_graph* ic3 = NULL; lecnn_graph* iv3 = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 64, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_I8, 4, ish);
+            uint32_t sd = 61;
+            {
+                int64_t n = lecnn_tensor_numel(&g->slots[in]);
+                int8_t* q = (int8_t*)g->slots[in].data;
+                for (int64_t i = 0; i < n; i++) {
+                    sd = sd * 1664525u + 1013904223u;
+                    float u = (float)((sd >> 8) & 0xFFFFFFu) / 16777216.0f;
+                    float v = (u * 2.0f - 1.0f) * 0.5f;
+                    long iv = lroundf(v / 0.01f);
+                    if (iv > 127) iv = 127; if (iv < -127) iv = -127;
+                    q[i] = (int8_t)iv;
+                }
+                g->slots[in].scales = (float*)malloc(sizeof(float));
+                g->slots[in].scales[0] = 0.01f;
+                g->slots[in].num_scales = 1;
+                g->slots[in].flags |= LECNN_TENSOR_HAS_SCALES;
+            }
+            g->input_slot = in;
+            int64_t ws[4] = {64, 64, 3, 3};
+            uint32_t wi = lecnn_graph_add_weight(g, LECNN_I4, 4, ws);
+            {
+                lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+                lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+                uint32_t s2 = 67; lecnn_tensor_fill_random(&wf, 0.08f, &s2);
+                g->slots[wi].scales = (float*)malloc(64 * sizeof(float));
+                lecnn_quantize_int4_per_channel(wf.data, lecnn_tensor_numel(&wf), 64,
+                                                (uint8_t*)g->slots[wi].data, g->slots[wi].scales);
+                g->slots[wi].num_scales = 64;
+                g->slots[wi].flags |= LECNN_TENSOR_HAS_SCALES;
+                lecnn_tensor_release(&wf);
+            }
+            int64_t bs[4] = {64, 1, 1, 1};
+            uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = wi; nd.bias = bi; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 1; nd.groups = 1; nd.relu = 1;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: INT4 implicit Vulkan unavailable\n"); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "INT4 implicit CPU runs" : "INT4 implicit Vulkan runs");
+            if (pass == 1) printf("  (gpu=%.3f ms)\n", lecnn_context_last_gpu_ms(ctx));
+            lecnn_context_destroy(ctx);
+            if (pass == 0) ic3 = g; else iv3 = g;
+        }
+        if (ic3 && iv3) {
+            double d = maxdiff(&ic3->slots[ic3->output_slot], &iv3->slots[iv3->output_slot]);
+            printf("  INT4 implicit CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 2e-3, "Vulkan INT4 implicit GEMM matches CPU oracle (<2e-3)");
+        }
+        if (ic3) lecnn_graph_destroy(ic3);
+        if (iv3) lecnn_graph_destroy(iv3);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);

@@ -316,6 +316,22 @@ lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) {
                                 if (gs == LECNN_OK) break;
                                 if (gs != LECNN_ERR_UNSUPPORTED) return gs;
                             }
+                            /* Implicit-GEMM INT4 conv (any k, stride 1). */
+                            if (nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
+                                in->shape[0] == 1 && out->dtype == LECNN_F32) {
+                                uint32_t M4b = (uint32_t)w->shape[0], HW4b = (uint32_t)(out->shape[2] * out->shape[3]);
+                                vk_buffer* scratch = vk_buffer_acquire(vk, (size_t)M4b * HW4b * 4);
+                                if (!scratch) return LECNN_ERR_BACKEND;
+                                lecnn_status gs = vk_dispatch_conv_gemm_int4(vk, wpbuf, inbuf2, scratch,
+                                    (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                                    M4b, (uint32_t)w->shape[2], (uint32_t)w->shape[3], nd->pad_h, nd->pad_w);
+                                if (gs == LECNN_OK)
+                                    gs = vk_dispatch_dequant_i32(vk, scratch, sbuf, bbuf4, outbuf,
+                                                                 (uint64_t)lecnn_tensor_numel(out), HW4b, in->scales[0], nd->relu);
+                                vk_buffer_release(vk, scratch);
+                                if (gs == LECNN_OK) break;
+                                if (gs != LECNN_ERR_UNSUPPORTED) return gs;
+                            }
                             /* Fallback: flush, dequantize both, CPU conv, upload. */
                             {
                                 lecnn_tensor fin, dw4, fo4;
