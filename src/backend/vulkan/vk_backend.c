@@ -690,7 +690,6 @@ lecnn_status vk_dispatch_conv_gemm_int4_fused(vk_ctx* c, vk_buffer* packedW, vk_
                                               uint32_t cin, uint32_t hin, uint32_t win,
                                               uint32_t cout, uint32_t kh, uint32_t kw,
                                               int32_t ph, int32_t pw, float act_scale, uint32_t relu) {
-    if (!c->force_wave32_ok || !c->pipe_conv_gemm_int4_w32) return LECNN_ERR_UNSUPPORTED;
     uint32_t hout = hin + 2u * (uint32_t)ph - kh + 1;
     uint32_t wout = win + 2u * (uint32_t)pw - kw + 1;
     uint32_t ktot = cin * kh * kw;
@@ -701,7 +700,11 @@ lecnn_status vk_dispatch_conv_gemm_int4_fused(vk_ctx* c, vk_buffer* packedW, vk_
     p.g.hin = hin; p.g.win = win; p.g.hout = hout; p.g.wout = wout;
     p.g.kh = kh; p.g.kw = kw; p.g.ph = ph; p.g.pw = pw;
     p.act_scale = act_scale; p.relu = relu;
-    return dispatch(c, c->pipe_conv_gemm_int4_w32, packedW, act, wscales, bias, out, &p, sizeof(p),
+    if (c->force_wave32_ok && c->pipe_conv_gemm_int4_w32)
+        return dispatch(c, c->pipe_conv_gemm_int4_w32, packedW, act, wscales, bias, out, &p, sizeof(p),
+                        (cout / 64), (hwout / 64), 1);
+    if (!c->pipe_conv_gemm_int4 || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
+    return dispatch(c, c->pipe_conv_gemm_int4, packedW, act, wscales, bias, out, &p, sizeof(p),
                     (cout / 64), (hwout / 64), 1);
 }
 lecnn_status vk_dispatch_conv_gemm_int8_fused(vk_ctx* c, vk_buffer* w, vk_buffer* act,

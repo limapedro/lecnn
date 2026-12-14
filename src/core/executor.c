@@ -338,41 +338,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             if (fs == LECNN_OK) break;
                             if (fs != LECNN_ERR_UNSUPPORTED) return fs;
                         }
-                        if (in->dtype == LECNN_I8) { /* INT4xINT8 coop-matrix GEMM path (1x1) */
-                            uint32_t M4 = (uint32_t)w->shape[0], K4 = (uint32_t)in->shape[1];
-                            uint32_t HW4 = (uint32_t)(in->shape[2] * in->shape[3]);
-                            int coop_ok = vk_has_coop_matrix(vk) && vk_subgroup_size(vk) == 64 &&
-                                w->shape[2] == 1 && w->shape[3] == 1 && nd->stride_h == 1 && nd->stride_w == 1 &&
-                                nd->pad_h == 0 && nd->pad_w == 0 && (nd->groups <= 1) && in->shape[0] == 1 &&
-                                in->scales && in->num_scales >= 1 &&
-                                (M4 % 64 == 0) && (HW4 % 64 == 0) && (K4 % 64 == 0);
-                            if (coop_ok) {
-                                vk_buffer* scratch = vk_buffer_acquire(vk, (size_t)M4 * HW4 * 4);
-                                if (!scratch) return LECNN_ERR_BACKEND;
-                                lecnn_status gs = vk_dispatch_gemm_int4_coop(vk, wpbuf, cinbuf, scratch, M4, HW4, K4);
-                                if (gs == LECNN_OK)
-                                    gs = vk_dispatch_dequant_i32(vk, scratch, sbuf, bbuf4, coutbuf,
-                                                                 (uint64_t)lecnn_tensor_numel(out), HW4, in->scales[0], nd->relu);
-                                vk_buffer_release(vk, scratch);
-                                if (gs == LECNN_OK) break;
-                                if (gs != LECNN_ERR_UNSUPPORTED) return gs;
-                            }
-                            /* Implicit-GEMM INT4 conv (any k, stride 1). */
-                            if (nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
-                                in->shape[0] == 1) {
-                                uint32_t M4b = (uint32_t)w->shape[0], HW4b = (uint32_t)(out->shape[2] * out->shape[3]);
-                                vk_buffer* scratch = vk_buffer_acquire(vk, (size_t)M4b * HW4b * 4);
-                                if (!scratch) return LECNN_ERR_BACKEND;
-                                lecnn_status gs = vk_dispatch_conv_gemm_int4(vk, wpbuf, cinbuf, scratch,
-                                    (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
-                                    M4b, (uint32_t)w->shape[2], (uint32_t)w->shape[3], nd->pad_h, nd->pad_w);
-                                if (gs == LECNN_OK)
-                                    gs = vk_dispatch_dequant_i32(vk, scratch, sbuf, bbuf4, coutbuf,
-                                                                 (uint64_t)lecnn_tensor_numel(out), HW4b, in->scales[0], nd->relu);
-                                vk_buffer_release(vk, scratch);
-                                if (gs == LECNN_OK) break;
-                                if (gs != LECNN_ERR_UNSUPPORTED) return gs;
-                            }
+                        if (in->dtype == LECNN_I8) {
                             /* Fallback: flush, dequantize both, CPU conv, upload. */
                             {
                                 lecnn_tensor fin, dw4, fo4;
