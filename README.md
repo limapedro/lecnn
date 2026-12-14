@@ -42,16 +42,26 @@ AMD Radeon RX 7600, Release build. These are *v0.1 upper bounds* — the direct-
 kernel is naive and every dispatch currently synchronizes with the host. They are a
 baseline to beat, not a claim of beating NCNN/PyTorch.
 
-| Workload | CPU | Vulkan |
-|---|---|---|
-| ESPCN 1280×720 → 5120×2880, scale 4 | — | ~509 ms |
-| Single conv 1×64×128×128, 3×3, +ReLU | ~1835 ms | ~14.2 ms |
-| Single depthwise conv 1×64×128×128, 3×3 | ~15.4 ms | ~13.3 ms |
+| Workload | CPU | Vulkan (wall) | Vulkan (GPU) | PyTorch-ROCm (GPU) |
+|---|---|---|---|---|
+| ESPCN 1280×720 → 5120×2880, scale 4 | — | ~152 ms | — | FP32 14.5 ms / FP16 8.1 ms |
+| Single conv 1×64×128×128, 3×3, +ReLU | ~1870 ms | ~4.1 ms | **1.51 ms** | FP32 0.179 ms / FP16 0.112 ms |
+| Single depthwise conv 1×64×128×128, 3×3 | ~15.8 ms | ~3.0 ms | **0.42 ms** | FP32 0.391 ms / FP16 0.385 ms |
+| INT4 dense conv (same shapes) | ~1944 ms | ~6.6 ms | 3.02 ms | — |
 
-Conv uses output-channel blocking ×4 (dense only) and a 16×8 workgroup; that took the
-dense-conv benchmark from ~17 ms to ~14.2 ms. Depthwise GPU is currently only marginally
-faster than CPU at this size — per-dispatch transfer/host-sync dominates the naive kernel;
-a dedicated depthwise kernel with batched dispatch is future work, not a claim.
+PyTorch measured same-day on this machine with `benchmarks/compare_pytorch.py`
+(torch 2.9.1+rocm7.2.1, RX 7600); LeCNN wall includes host upload/download + sync,
+GPU column is from Vulkan timestamp queries, so compare GPU↔GPU.
+
+History of the big wins so far: batched single-submission dispatch; persistent
+staging (HOST_CACHED readback — write-combined download measured 11 ms/4 MB and
+was most of ESPCN's first 550 ms); shared-memory tiled conv + OC-blocking ×4.
+Remaining kernel gap vs PyTorch on dense conv (~8×) is the implicit-GEMM /
+cooperative-matrix work — see `docs/hardware/` for the RDNA/Vulkan study that
+drives it (RDNA3 WMMA 16×16×16 incl. INT4 at ISA level; Vulkan exposes
+FP16/INT8 coop-matrix, INT4 = unpack→dot). INT4 weights are 8× smaller and
+verified bit-comparable to dequantized FP32; the naive INT4 kernel is slower
+than tiled FP32 at cache-resident sizes and needs its tiled version.
 
 ## Usage
 
@@ -118,7 +128,7 @@ Key design points:
 | 2. Inference engine | Graph, shape inference, model loader, CPU+vulkan executors, memory reuse | ✅ v0.1 (core subset) |
 | 3. CNN optimization | Direct/1×1/depthwise conv, fusion, autotuning; bigger operator set | 🚧 direct+grouped(depthwise)+1×1 conv on GPU, fused ReLU, Mul/Clamp ops, residual-block & EDSR-lite builders; tiled/Winograd GEMM pending |
 | 4. Advanced inference | Implicit GEMM, Winograd, packed layouts, FP16 paths, pipeline cache tuning | ⏳ |
-| 5. Quantization | INT8 kernels, calibration/PTQ, INT4/FP8/FP4, mixed precision | 🚧 CPU INT8 utilities only |
+| 5. Quantization | INT8 kernels, calibration/PTQ, INT4/FP8/FP4, mixed precision | 🚧 INT4 weight-only GPU kernel (verified vs dequantized FP32) + CPU INT8/INT4 quantizers; FP16 path next |
 | 6. Model ecosystem | ONNX importer, Python bindings, converter tools | ⏳ |
 | 7. Training | Vulkan backward kernels, autograd graph, FP16+FP32-master training, QAT | 🚧 CPU reference backward + AdamW |
 | 8. Extreme optimization | Per-arch kernels, auto precision selection, autotuning, multi-device | ⏳ |
@@ -126,6 +136,13 @@ Key design points:
 Nothing in later phases is claimed as done. Benchmarks against NCNN/PyTorch/ONNX Runtime
 under identical hardware/precision/quality are a project goal (§8 of the design proposal),
 not a v0.1 result.
+
+## Hardware study
+
+`docs/hardware/` contains the compiled RDNA 1–4 + Vulkan documentation study
+(official ISA PDFs and Khronos/AMD pages downloaded to `sources/`, with
+`fetch_sources.ps1` to re-download, and extraction scripts). Start with
+`docs/hardware/RDNA.md` and `docs/hardware/VULKAN.md`.
 
 ## Development notes
 

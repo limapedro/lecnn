@@ -54,6 +54,7 @@ typedef struct lecnn_tensor {
     float*   scales;                 /* optional per-output-channel scales (owned) */
     uint32_t num_scales;
     void*    device_buffer;          /* backend-owned (Vulkan), do not touch */
+    void*    device_buffer2;         /* backend-owned auxiliary (e.g. scales) */
 } lecnn_tensor;
 
 static inline size_t lecnn_dtype_size(lecnn_dtype dt) {
@@ -79,6 +80,8 @@ lecnn_status lecnn_tensor_create(lecnn_tensor* t, lecnn_dtype dtype,
 void lecnn_tensor_release(lecnn_tensor* t);          /* frees host data + scales only */
 void lecnn_tensor_recompute_strides(lecnn_tensor* t);
 lecnn_status lecnn_tensor_resize(lecnn_tensor* t, int32_t dims, const int64_t* shape);
+/* Set shape/strides/size without allocating host data (device-only tensors). */
+lecnn_status lecnn_tensor_resize_nodata(lecnn_tensor* t, int32_t dims, const int64_t* shape);
 void lecnn_tensor_fill(lecnn_tensor* t, float value);            /* F32 only in v0.1 */
 void lecnn_tensor_fill_random(lecnn_tensor* t, float scale, uint32_t* seed); /* deterministic, F32 */
 

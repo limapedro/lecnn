@@ -1,0 +1,51 @@
+#version 450
+/* INT4 weight-only convolution (dense, groups==1).
+ * Weights: int4 nibbles packed 8-per-uint32 (two's complement), per-output-
+ * channel scales. Activations FP32, accumulation FP32, dequantize in-shader:
+ *   w = signed_nibble * scale[oc]
+ * RDNA3 has no native INT4 arithmetic; the win is 8x weight bandwidth. */
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer Input { float in_data[]; };
+layout(set = 0, binding = 1) readonly buffer PackedW { uint w_data[]; };
+layout(set = 0, binding = 2) readonly buffer Scales { float s_data[]; };
+layout(set = 0, binding = 3) readonly buffer Bias { float b_data[]; };
+layout(set = 0, binding = 4) buffer Output { float out_data[]; };
+layout(push_constant) uniform Push {
+    uint n, cin, h, w, cout, kh, kw, stride_h, stride_w;
+    int pad_h, pad_w;
+    uint relu;
+    uint groups;
+    uint ocb;
+} p;
+float unpack4(uint wi) {
+    uint word = w_data[wi >> 3];
+    uint nib = (word >> ((wi & 7u) * 4u)) & 0xFu;
+    int q = int(nib);
+    if (q >= 8) q -= 16;
+    return float(q);
+}
+void main() {
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    uint z = gl_GlobalInvocationID.z;
+    uint hout = (p.h + 2u * uint(p.pad_h) - p.kh) / p.stride_h + 1u;
+    uint wout = (p.w + 2u * uint(p.pad_w) - p.kw) / p.stride_w + 1u;
+    if (oy >= hout || ox >= wout || z >= p.n * p.cout) return;
+    uint oc = z % p.cout;
+    uint n = z / p.cout;
+    float scale = s_data[oc];
+    float acc = b_data[oc];
+    uint oc_base_idx = oc * p.cin * p.kh * p.kw;
+    for (uint ic = 0; ic < p.cin; ic++)
+    for (uint ky = 0; ky < p.kh; ky++)
+    for (uint kx = 0; kx < p.kw; kx++) {
+        int iy = int(oy * p.stride_h + ky) - p.pad_h;
+        int ix = int(ox * p.stride_w + kx) - p.pad_w;
+        if (iy < 0 || ix < 0 || iy >= int(p.h) || ix >= int(p.w)) continue;
+        uint wi = oc_base_idx + (ic * p.kh + ky) * p.kw + kx;
+        float iv = in_data[((n * p.cin + ic) * p.h + uint(iy)) * p.w + uint(ix)];
+        acc += iv * unpack4(wi) * scale;
+    }
+    if (p.relu != 0u && acc < 0.0) acc = 0.0;
+    out_data[((n * p.cout + oc) * hout + oy) * wout + ox] = acc;
+}

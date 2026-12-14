@@ -21,6 +21,8 @@ lecnn_backend_kind lecnn_context_backend(const lecnn_context* ctx);
 const char* lecnn_context_device_name(const lecnn_context* ctx);
 /* Wall time (ms) of the last graph_execute (includes host sync for Vulkan). */
 double lecnn_context_last_execute_ms(const lecnn_context* ctx);
+/* GPU-side time (ms) of the last Vulkan batch (0 for CPU / unavailable). */
+double lecnn_context_last_gpu_ms(const lecnn_context* ctx);
 
 /* Execute graph: input host data is read from graph slot `input_slot`
  * (caller sets shape + data), output host data lands in `output_slot`.

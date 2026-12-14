@@ -14,12 +14,22 @@ void vk_destroy_ctx(vk_ctx* ctx);
 vk_buffer* vk_buffer_acquire(vk_ctx* ctx, size_t bytes); /* exact-size reuse */
 void vk_buffer_release(vk_ctx* ctx, vk_buffer* b);        /* returns to pool */
 void vk_buffer_free_all(vk_ctx* ctx);                     /* destroy pool + live */
+double vk_last_gpu_ms(vk_ctx* ctx);
+lecnn_status vk_batch_begin(vk_ctx* ctx);
+lecnn_status vk_batch_end(vk_ctx* ctx);
+lecnn_status vk_copy_device(vk_ctx* ctx, vk_buffer* dst, const vk_buffer* src, size_t bytes);
 lecnn_status vk_upload(vk_ctx* ctx, vk_buffer* dst, const void* host, size_t bytes);
 lecnn_status vk_download(vk_ctx* ctx, const vk_buffer* src, void* host, size_t bytes);
 lecnn_status vk_dispatch_conv(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias,
                               vk_buffer* out, uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
                               uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
                               int32_t ph, int32_t pw, uint32_t relu, uint32_t groups);
+/* INT4 weight-only conv: wpacked holds nibbles packed 8-per-uint32. */
+lecnn_status vk_dispatch_conv_int4(vk_ctx* ctx, vk_buffer* in, vk_buffer* wpacked,
+                                   vk_buffer* scales, vk_buffer* bias, vk_buffer* out,
+                                   uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
+                                   uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
+                                   int32_t ph, int32_t pw, uint32_t relu);
 lecnn_status vk_dispatch_pixelshuffle(vk_ctx* ctx, vk_buffer* in, vk_buffer* out,
                                       uint32_t n, uint32_t cin, uint32_t h, uint32_t w,
                                       uint32_t r, uint32_t cout);

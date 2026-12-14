@@ -4,3 +4,7 @@ build/
 .vs/
 *.user
 vulkan-1.dll
+
+docs/hardware/sources/*.pdf
+docs/hardware/sources/*.html
+bench_prof.txt

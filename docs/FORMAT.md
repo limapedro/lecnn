@@ -1,11 +1,11 @@
-# `.lecnn` model format — version 2
+# `.lecnn` model format — version 3
 
 Little-endian binary layout written by `lecnn_model_save` / read by `lecnn_model_load`.
 
 ```
 Header
   char[4]  magic "LECN"
-  u32      version = 2 (v2 adds `beta` to lecnn_node; v1 files are rejected)
+  u32      version = 3 (v3 adds per-slot scales; v1/v2 files are rejected)
   u32      slot_count
   u32      node_count
   u32      input_slot
@@ -17,7 +17,8 @@ Slots (slot_count entries)
   u32      flags (LECNN_TENSOR_WEIGHT = persistent weight with payload)
   i64[4]   shape
   u64      payload_bytes (weight slots only; 0 otherwise)
-  u8[]     weight payload (payload_bytes, FP32 in v1)
+  u8[]     weight payload (payload_bytes; FP32, or nibble-packed INT4)
+  u32      num_scales, then num_scales x f32 per-output-channel scales (INT4)
 
 Nodes (node_count entries)
   lecnn_node serialized verbatim (op, inputs, weight/bias slots, scalars)

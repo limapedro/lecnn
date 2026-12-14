@@ -222,6 +222,79 @@ int main(void) {
         if (mc) lecnn_graph_destroy(mc);
         if (mv) lecnn_graph_destroy(mv);
     }
+    /* 10. INT4 weight-only conv: quantization error bound + CPU vs Vulkan */
+    {
+        uint32_t seed = 31;
+        lecnn_tensor wf; int64_t ws[4] = {16, 8, 3, 3};
+        lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+        lecnn_tensor_fill_random(&wf, 0.08f, &seed);
+        double err4 = lecnn_quantize_int4_roundtrip_max_error(wf.data, lecnn_tensor_numel(&wf), 16);
+        printf("  INT4 round-trip max err = %g (max|w|<=0.08, bound ~0.08/7)\n", err4);
+        CHECK(err4 > 0 && err4 < 0.012, "INT4 per-channel quantization sane");
+        /* packed weights + scales */
+        int64_t wn = lecnn_tensor_numel(&wf);
+        uint8_t* packed = (uint8_t*)malloc((size_t)((wn + 1) / 2));
+        float* scales = (float*)malloc(16 * sizeof(float));
+        lecnn_quantize_int4_per_channel(wf.data, wn, 16, packed, scales);
+        float* deq = (float*)malloc((size_t)wn * sizeof(float));
+        lecnn_dequantize_int4_per_channel(packed, wn, 16, scales, deq);
+
+        lecnn_graph* ic = NULL; lecnn_graph* iv = NULL; lecnn_graph* if32 = NULL;
+        for (int pass = 0; pass < 3; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 8, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 17; lecnn_tensor_fill_random(&g->slots[in], 0.3f, &sd);
+            g->input_slot = in;
+            uint32_t wi;
+            if (pass == 2) { /* FP32 reference with dequantized weights */
+                wi = lecnn_graph_add_weight(g, LECNN_F32, 4, ws);
+                memcpy(g->slots[wi].data, deq, (size_t)wn * 4);
+            } else {
+                wi = lecnn_graph_add_weight(g, LECNN_I4, 4, ws);
+                free(g->slots[wi].data);
+                g->slots[wi].data = (float*)malloc((size_t)((wn + 1) / 2));
+                memcpy(g->slots[wi].data, packed, (size_t)((wn + 1) / 2));
+                g->slots[wi].scales = (float*)malloc(16 * sizeof(float));
+                memcpy(g->slots[wi].scales, scales, 16 * sizeof(float));
+                g->slots[wi].num_scales = 16;
+                g->slots[wi].flags |= LECNN_TENSOR_HAS_SCALES;
+            }
+            int64_t bs[4] = {16, 1, 1, 1};
+            uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = wi; nd.bias = bi; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 1; nd.groups = 1; nd.relu = 1;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = (pass == 1) ? LECNN_BACKEND_VULKAN : LECNN_BACKEND_CPU;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: INT4 Vulkan unavailable\n"); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "INT4 conv CPU runs" : (pass == 1 ? "INT4 conv Vulkan runs" : "INT4 FP32-ref runs"));
+            lecnn_context_destroy(ctx);
+            if (pass == 0) ic = g; else if (pass == 1) iv = g; else if32 = g;
+        }
+        if (ic && iv) {
+            double d = maxdiff(&ic->slots[ic->output_slot], &iv->slots[iv->output_slot]);
+            printf("  INT4 CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-4, "Vulkan INT4 conv matches CPU dequant reference (<1e-4)");
+        }
+        if (iv && if32) {
+            double d = maxdiff(&iv->slots[iv->output_slot], &if32->slots[if32->output_slot]);
+            printf("  INT4 vs FP32(dequant) max diff = %g\n", d);
+            CHECK(d < 1e-4, "INT4 Vulkan == FP32 conv on dequantized weights");
+        }
+        free(packed); free(scales); free(deq);
+        lecnn_tensor_release(&wf);
+        if (ic) lecnn_graph_destroy(ic);
+        if (iv) lecnn_graph_destroy(iv);
+        if (if32) lecnn_graph_destroy(if32);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);

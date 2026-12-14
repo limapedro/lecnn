@@ -23,6 +23,7 @@ set(LEC_SOURCES
   src/core/executor.c
   src/ops/cpu_ops.c
   src/quantization/int8.c
+  src/quantization/int4.c
   src/training/training.c
 )
 
@@ -37,6 +38,8 @@ if(LECNN_WITH_VULKAN)
     file(MAKE_DIRECTORY ${GEN_DIR})
     set(SHADER_DEFS
       "convolution/conv.comp:conv_comp_spv"
+      "convolution/conv_tiled.comp:conv_tiled_comp_spv"
+      "convolution/conv_int4.comp:conv_int4_comp_spv"
       "pixelshuffle/pixelshuffle.comp:pixelshuffle_comp_spv"
       "elementwise/relu.comp:relu_comp_spv"
       "elementwise/add.comp:add_comp_spv"

@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <string.h>
 #include "conv_comp_spv.h"
+#include "conv_tiled_comp_spv.h"
+#include "conv_int4_comp_spv.h"
 #include "pixelshuffle_comp_spv.h"
 #include "relu_comp_spv.h"
 #include "add_comp_spv.h"
@@ -17,9 +19,34 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_int4, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp;
+    VkQueryPool time_pool;
+    float timestamp_period_ns;
+    double last_gpu_ms;
     VkPipelineLayout layout;
     vk_buffer* all; /* every allocation ever made (freelist = !in_use entries) */
+    /* Batched recording: when batching, uploads/dispatches record into
+       batch_cmd and a single submit+wait happens at vk_batch_end. */
+    VkCommandBuffer batch_cmd;
+    int batching;
+    VkBuffer* pend_bufs;        /* staging buffers to destroy at batch end */
+    VkDeviceMemory* pend_mems;
+    uint32_t pend_count, pend_cap;
+    /* Persistent host-visible staging ring: avoids a buffer+memory alloc
+       per transfer (multi-ms on some drivers). Batched uploads rotate slots;
+       if a batch would wrap the ring, it flushes and starts a fresh batch. */
+    VkBuffer stg_buf[16];
+    VkDeviceMemory stg_mem[16];
+    void* stg_ptr[16]; /* permanently mapped at creation (host-coherent) */
+    size_t stg_cap_bytes[16];
+    uint32_t stg_next;
+    uint32_t uploads_in_batch;
+    /* Dedicated HOST_CACHED download staging: reading WC/uncached host
+       memory measured ~11ms/4MB; cached BAR memory is ~50x faster to read. */
+    VkBuffer dl_buf;
+    VkDeviceMemory dl_mem;
+    void* dl_ptr;
+    size_t dl_cap_bytes;
 };
 
 static uint32_t find_memory(VkPhysicalDevice phys, uint32_t filter, VkMemoryPropertyFlags props) {
@@ -83,45 +110,146 @@ static lecnn_status submit_wait(vk_ctx* c, VkCommandBuffer cmd) {
     vkFreeCommandBuffers(c->device, c->cmd_pool, 1, &cmd);
     return LECNN_OK;
 }
-lecnn_status vk_upload(vk_ctx* c, vk_buffer* dst, const void* host, size_t bytes) {
-    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-    bi.size = bytes; bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VkBuffer staging; if (vkCreateBuffer(c->device, &bi, NULL, &staging) != VK_SUCCESS) return LECNN_ERR_BACKEND;
-    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c->device, staging, &mr);
-    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-    ai.allocationSize = mr.size;
-    ai.memoryTypeIndex = find_memory(c->physical, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    VkDeviceMemory mem;
-    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &ai, NULL, &mem) != VK_SUCCESS) { vkDestroyBuffer(c->device, staging, NULL); return LECNN_ERR_BACKEND; }
-    void* p; vkMapMemory(c->device, mem, 0, bytes, 0, &p); memcpy(p, host, bytes); vkUnmapMemory(c->device, mem);
-    vkBindBufferMemory(c->device, staging, mem, 0);
-    VkCommandBuffer cmd = begin_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
-    VkBufferCopy region = { 0, 0, bytes };
-    vkCmdCopyBuffer(cmd, staging, dst->buffer, 1, &region);
-    lecnn_status st = submit_wait(c, cmd);
-    vkDestroyBuffer(c->device, staging, NULL); vkFreeMemory(c->device, mem, NULL);
+/* --- batched recording --- */
+static int pend_push(vk_ctx* c, VkBuffer b, VkDeviceMemory m) {
+    if (c->pend_count == c->pend_cap) {
+        uint32_t nc = c->pend_cap ? c->pend_cap * 2 : 16;
+        VkBuffer* nb = (VkBuffer*)realloc(c->pend_bufs, nc * sizeof(VkBuffer));
+        VkDeviceMemory* nm = (VkDeviceMemory*)realloc(c->pend_mems, nc * sizeof(VkDeviceMemory));
+        if (!nb || !nm) return 0;
+        c->pend_bufs = nb; c->pend_mems = nm; c->pend_cap = nc;
+    }
+    c->pend_bufs[c->pend_count] = b; c->pend_mems[c->pend_count] = m; c->pend_count++;
+    return 1;
+}
+static void pend_destroy_all(vk_ctx* c) {
+    for (uint32_t i = 0; i < c->pend_count; i++) {
+        vkDestroyBuffer(c->device, c->pend_bufs[i], NULL);
+        vkFreeMemory(c->device, c->pend_mems[i], NULL);
+    }
+    c->pend_count = 0;
+}
+lecnn_status vk_batch_begin(vk_ctx* c) {
+    if (!c || c->batching) return LECNN_ERR_BACKEND;
+    c->batch_cmd = begin_cmd(c);
+    if (!c->batch_cmd) return LECNN_ERR_BACKEND;
+    c->batching = 1;
+    c->uploads_in_batch = 0;
+    if (c->time_pool) vkCmdResetQueryPool(c->batch_cmd, c->time_pool, 0, 2);
+    if (c->time_pool) vkCmdWriteTimestamp(c->batch_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->time_pool, 0);
+    return LECNN_OK;
+}
+lecnn_status vk_batch_end(vk_ctx* c) {
+    if (!c || !c->batching) return LECNN_OK;
+    c->batching = 0;
+    c->uploads_in_batch = 0;
+    if (c->time_pool) vkCmdWriteTimestamp(c->batch_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->time_pool, 1);
+    lecnn_status st = submit_wait(c, c->batch_cmd);
+    c->batch_cmd = VK_NULL_HANDLE;
+    if (st == LECNN_OK && c->time_pool && c->timestamp_period_ns > 0) {
+        uint64_t ts[2] = { 0, 0 };
+        if (vkGetQueryPoolResults(c->device, c->time_pool, 0, 2, sizeof(ts), ts,
+                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] >= ts[0])
+            c->last_gpu_ms = (double)(ts[1] - ts[0]) * c->timestamp_period_ns / 1e6;
+    }
+    pend_destroy_all(c);
+    vkResetDescriptorPool(c->device, c->desc_pool, 0);
     return st;
+}
+double vk_last_gpu_ms(vk_ctx* c) { return c ? c->last_gpu_ms : 0.0; }
+static VkCommandBuffer record_cmd(vk_ctx* c) { return c->batching ? c->batch_cmd : begin_cmd(c); }
+static lecnn_status finish_cmd(vk_ctx* c, VkCommandBuffer cmd) {
+    if (c->batching) return LECNN_OK; /* submitted together at batch end */
+    return submit_wait(c, cmd);
+}
+static void batch_barrier(VkCommandBuffer cmd) {
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 1, &mb, 0, NULL, 0, NULL);
+}
+/* Returns a mapped staging slot with capacity >= bytes (grows on demand). */
+static void* staging_acquire(vk_ctx* c, uint32_t* slot_out, size_t bytes) {
+    uint32_t slot = c->stg_next++ % 16;
+    *slot_out = slot;
+    if (c->stg_cap_bytes[slot] < bytes) {
+        if (c->stg_buf[slot]) { vkUnmapMemory(c->device, c->stg_mem[slot]); vkDestroyBuffer(c->device, c->stg_buf[slot], NULL); vkFreeMemory(c->device, c->stg_mem[slot], NULL); c->stg_buf[slot] = VK_NULL_HANDLE; c->stg_ptr[slot] = NULL; }
+        VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        bi.size = bytes; bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(c->device, &bi, NULL, &c->stg_buf[slot]) != VK_SUCCESS) return NULL;
+        VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c->device, c->stg_buf[slot], &mr);
+        VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = find_memory(c->physical, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &ai, NULL, &c->stg_mem[slot]) != VK_SUCCESS) return NULL;
+        vkBindBufferMemory(c->device, c->stg_buf[slot], c->stg_mem[slot], 0);
+        if (vkMapMemory(c->device, c->stg_mem[slot], 0, VK_WHOLE_SIZE, 0, &c->stg_ptr[slot]) != VK_SUCCESS) return NULL;
+        c->stg_cap_bytes[slot] = bytes;
+    }
+    return c->stg_ptr[slot];
+}
+lecnn_status vk_upload(vk_ctx* c, vk_buffer* dst, const void* host, size_t bytes) {
+    if (!bytes) return LECNN_OK;
+    if (c->batching && c->uploads_in_batch >= 16) { /* ring would wrap: flush, restart batch */
+        lecnn_status bst = vk_batch_end(c);
+        if (bst != LECNN_OK) return bst;
+        bst = vk_batch_begin(c);
+        if (bst != LECNN_OK) return bst;
+    }
+    uint32_t slot;
+    void* p = staging_acquire(c, &slot, bytes);
+    if (!p) return LECNN_ERR_BACKEND;
+    memcpy(p, host, bytes);
+    VkCommandBuffer cmd = record_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
+    VkBufferCopy region = { 0, 0, bytes };
+    vkCmdCopyBuffer(cmd, c->stg_buf[slot], dst->buffer, 1, &region);
+    if (c->batching) { c->uploads_in_batch++; return LECNN_OK; }
+    return submit_wait(c, cmd);
+}
+lecnn_status vk_copy_device(vk_ctx* c, vk_buffer* dst, const vk_buffer* src, size_t bytes) {
+    VkCommandBuffer cmd = record_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
+    if (c->batching) batch_barrier(cmd); /* compute -> transfer visibility */
+    VkBufferCopy region = { 0, 0, bytes };
+    vkCmdCopyBuffer(cmd, src->buffer, dst->buffer, 1, &region);
+    return finish_cmd(c, cmd);
 }
 lecnn_status vk_download(vk_ctx* c, const vk_buffer* src, void* host, size_t bytes) {
-    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-    bi.size = bytes; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VkBuffer staging; if (vkCreateBuffer(c->device, &bi, NULL, &staging) != VK_SUCCESS) return LECNN_ERR_BACKEND;
-    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c->device, staging, &mr);
-    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-    ai.allocationSize = mr.size;
-    ai.memoryTypeIndex = find_memory(c->physical, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    VkDeviceMemory mem;
-    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &ai, NULL, &mem) != VK_SUCCESS) { vkDestroyBuffer(c->device, staging, NULL); return LECNN_ERR_BACKEND; }
-    vkBindBufferMemory(c->device, staging, mem, 0);
+    if (c->batching) { /* host readback requires completed submission */
+        lecnn_status bst = vk_batch_end(c);
+        if (bst != LECNN_OK) return bst;
+    }
+    if (!bytes) return LECNN_OK;
+    if (c->dl_cap_bytes < bytes) {
+        if (c->dl_buf) { vkUnmapMemory(c->device, c->dl_mem); vkDestroyBuffer(c->device, c->dl_buf, NULL); vkFreeMemory(c->device, c->dl_mem, NULL); c->dl_buf = VK_NULL_HANDLE; }
+        VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        bi.size = bytes; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(c->device, &bi, NULL, &c->dl_buf) != VK_SUCCESS) return LECNN_ERR_BACKEND;
+        VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c->device, c->dl_buf, &mr);
+        VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = find_memory(c->physical, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &ai, NULL, &c->dl_mem) != VK_SUCCESS) { vkDestroyBuffer(c->device, c->dl_buf, NULL); c->dl_buf = VK_NULL_HANDLE; return LECNN_ERR_BACKEND; }
+        vkBindBufferMemory(c->device, c->dl_buf, c->dl_mem, 0);
+        if (vkMapMemory(c->device, c->dl_mem, 0, VK_WHOLE_SIZE, 0, &c->dl_ptr) != VK_SUCCESS) return LECNN_ERR_BACKEND;
+        c->dl_cap_bytes = bytes;
+    }
+    VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, c->dl_mem, 0, bytes };
+    vkFlushMappedMemoryRanges(c->device, 1, &range); /* harmless if already coherent */
     VkCommandBuffer cmd = begin_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
     VkBufferCopy region = { 0, 0, bytes };
-    vkCmdCopyBuffer(cmd, src->buffer, staging, 1, &region);
+    vkCmdCopyBuffer(cmd, src->buffer, c->dl_buf, 1, &region);
     lecnn_status st = submit_wait(c, cmd);
-    if (st == LECNN_OK) { void* p; vkMapMemory(c->device, mem, 0, bytes, 0, &p); memcpy(host, p, bytes); vkUnmapMemory(c->device, mem); }
-    vkDestroyBuffer(c->device, staging, NULL); vkFreeMemory(c->device, mem, NULL);
+    if (st == LECNN_OK) {
+        vkInvalidateMappedMemoryRanges(c->device, 1, &range);
+        memcpy(host, c->dl_ptr, bytes);
+    }
     return st;
 }
-static lecnn_status dispatch(vk_ctx* c, VkPipeline pipe, vk_buffer* b0, vk_buffer* b1, vk_buffer* b2, vk_buffer* b3,
+static lecnn_status dispatch(vk_ctx* c, VkPipeline pipe, vk_buffer* b0, vk_buffer* b1, vk_buffer* b2, vk_buffer* b3, vk_buffer* b4,
                              const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
     extern VkDescriptorSetLayout g_set_layout;
     VkDescriptorSet ds;
@@ -132,9 +260,9 @@ static lecnn_status dispatch(vk_ctx* c, VkPipeline pipe, vk_buffer* b0, vk_buffe
     dai.pSetLayouts = set_layouts;
     VkResult dar = vkAllocateDescriptorSets(c->device, &dai, &ds);
     if (dar != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkAllocateDescriptorSets failed: %d\n", (int)dar); return LECNN_ERR_BACKEND; }
-    vk_buffer* bufs[4] = { b0, b1, b2, b3 };
-    VkDescriptorBufferInfo binfos[4]; VkWriteDescriptorSet writes[4]; uint32_t nw = 0;
-    for (uint32_t i = 0; i < 4; i++) {
+    vk_buffer* bufs[5] = { b0, b1, b2, b3, b4 };
+    VkDescriptorBufferInfo binfos[5]; VkWriteDescriptorSet writes[5]; uint32_t nw = 0;
+    for (uint32_t i = 0; i < 5; i++) {
         if (!bufs[i]) continue;
         binfos[i] = (VkDescriptorBufferInfo){ bufs[i]->buffer, 0, VK_WHOLE_SIZE };
         writes[nw] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
@@ -143,11 +271,13 @@ static lecnn_status dispatch(vk_ctx* c, VkPipeline pipe, vk_buffer* b0, vk_buffe
         nw++;
     }
     vkUpdateDescriptorSets(c->device, nw, writes, 0, NULL);
-    VkCommandBuffer cmd = begin_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
+    VkCommandBuffer cmd = record_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
+    if (c->batching) batch_barrier(cmd);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &ds, 0, NULL);
     vkCmdPushConstants(cmd, c->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
     vkCmdDispatch(cmd, gx, gy, gz);
+    if (c->batching) return LECNN_OK; /* descriptor pool reset at batch end */
     lecnn_status st = submit_wait(c, cmd);
     vkResetDescriptorPool(c->device, c->desc_pool, 0);
     return st;
@@ -176,36 +306,54 @@ lecnn_status vk_dispatch_conv(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer*
                               uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
                               uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, uint32_t relu, uint32_t groups) {
     uint32_t grp = groups ? groups : 1;
+    conv_push_t p = { n, cin, h, wd, cout, kh, kw, sh, sw, ph, pw, relu, grp, 0 };
+    uint32_t hout = (h + 2u * (uint32_t)ph - kh) / sh + 1;
+    uint32_t wout = (wd + 2u * (uint32_t)pw - kw) / sw + 1;
+    /* Tiled shared-memory kernel for the common dense stride-1 case. */
+    if (grp == 1 && sh == 1 && sw == 1 && kh <= 5 && kw <= 5 && cout % 4 == 0 && c->pipe_conv_tiled) {
+        p.ocb = 4;
+        return dispatch(c, c->pipe_conv_tiled, in, w, bias, out, NULL, &p, sizeof(p),
+                        (wout + 15) / 16, (hout + 7) / 8, n * (cout / 4));
+    }
     /* Output-channel blocking x4 reuses each input load for 4 output channels.
        Only valid for dense conv (single group, one thread never crosses groups). */
     uint32_t ocb = (grp == 1 && cout % 4 == 0) ? 4 : 1;
-    conv_push_t p = { n, cin, h, wd, cout, kh, kw, sh, sw, ph, pw, relu, grp, ocb };
+    p.ocb = ocb;
+    return dispatch(c, c->pipe_conv, in, w, bias, out, NULL, &p, sizeof(p),
+                    (wout + 15) / 16, (hout + 7) / 8, n * (cout / ocb));
+}
+lecnn_status vk_dispatch_conv_int4(vk_ctx* c, vk_buffer* in, vk_buffer* wpacked, vk_buffer* scales,
+                                   vk_buffer* bias, vk_buffer* out,
+                                   uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
+                                   uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, uint32_t relu) {
+    if (!c->pipe_conv_int4) return LECNN_ERR_BACKEND;
+    conv_push_t p = { n, cin, h, wd, cout, kh, kw, sh, sw, ph, pw, relu, 1, 1 };
     uint32_t hout = (h + 2u * (uint32_t)ph - kh) / sh + 1;
     uint32_t wout = (wd + 2u * (uint32_t)pw - kw) / sw + 1;
-    return dispatch(c, c->pipe_conv, in, w, bias, out, &p, sizeof(p),
-                    (wout + 15) / 16, (hout + 7) / 8, n * (cout / ocb));
+    return dispatch(c, c->pipe_conv_int4, in, wpacked, scales, bias, out, &p, sizeof(p),
+                    (wout + 15) / 16, (hout + 7) / 8, n * cout);
 }
 lecnn_status vk_dispatch_pixelshuffle(vk_ctx* c, vk_buffer* in, vk_buffer* out, uint32_t n, uint32_t cin,
                                       uint32_t h, uint32_t w, uint32_t r, uint32_t cout) {
     ps_push_t p = { n, cin, h, w, r, cout };
-    return dispatch(c, c->pipe_ps, in, NULL, NULL, out, &p, sizeof(p),
+    return dispatch(c, c->pipe_ps, in, NULL, NULL, out, NULL, &p, sizeof(p),
                     ((w * r + 7) / 8), ((h * r + 7) / 8), n * cout);
 }
 lecnn_status vk_dispatch_relu(vk_ctx* c, vk_buffer* buf, uint64_t count, float alpha) {
     relu_push_t p = { (uint32_t)count, alpha };
-    return dispatch(c, c->pipe_relu, buf, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+    return dispatch(c, c->pipe_relu, buf, NULL, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
 lecnn_status vk_dispatch_add(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count) {
     add_push_t p = { (uint32_t)count };
-    return dispatch(c, c->pipe_add, a, b, NULL, out, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+    return dispatch(c, c->pipe_add, a, b, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
 lecnn_status vk_dispatch_mul(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count) {
     add_push_t p = { (uint32_t)count };
-    return dispatch(c, c->pipe_mul, a, b, NULL, out, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+    return dispatch(c, c->pipe_mul, a, b, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
 lecnn_status vk_dispatch_clamp(vk_ctx* c, vk_buffer* buf, uint64_t count, float lo, float hi) {
     clamp_push_t p = { (uint32_t)count, lo, hi };
-    return dispatch(c, c->pipe_clamp, buf, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+    return dispatch(c, c->pipe_clamp, buf, NULL, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
 vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     vk_ctx* c = (vk_ctx*)calloc(1, sizeof(vk_ctx));
@@ -241,10 +389,32 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(chosen, &props);
     if (name_out && name_cap) snprintf(name_out, name_cap, "%s (Vulkan %u.%u)", props.deviceName,
                                        VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion));
+    /* Probe FP16 shader arithmetic + cooperative matrix (RDNA3 WMMA) support,
+       and enable shaderFloat16 when available for FP16 kernels. */
+    VkPhysicalDeviceShaderFloat16Int8FeaturesKHR f16feats = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
+    VkPhysicalDeviceFeatures2 feats2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    feats2.pNext = &f16feats;
+    vkGetPhysicalDeviceFeatures2(chosen, &feats2);
+    int has_fp16 = f16feats.shaderFloat16 ? 1 : 0;
+    int has_int8 = f16feats.shaderInt8 ? 1 : 0;
+    uint32_t next = 0; vkEnumerateDeviceExtensionProperties(chosen, NULL, &next, NULL);
+    VkExtensionProperties* exts = (VkExtensionProperties*)malloc(next * sizeof(VkExtensionProperties));
+    vkEnumerateDeviceExtensionProperties(chosen, NULL, &next, exts);
+    int has_coop = 0, has_coop2 = 0;
+    for (uint32_t i = 0; i < next; i++) {
+        if (!strcmp(exts[i].extensionName, "VK_KHR_cooperative_matrix")) has_coop = 1;
+        if (!strcmp(exts[i].extensionName, "VK_NV_cooperative_matrix2")) has_coop2 = 1;
+    }
+    free(exts);
+    fprintf(stderr, "[lecnn-vk] %s: shaderFloat16=%d shaderInt8=%d cooperative_matrix=%d coop_matrix2=%d\n",
+            props.deviceName, has_fp16, has_int8, has_coop, has_coop2);
+    VkPhysicalDeviceShaderFloat16Int8FeaturesKHR enable16 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR };
+    enable16.shaderFloat16 = has_fp16 ? VK_TRUE : VK_FALSE;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
     qci.queueFamilyIndex = qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    if (has_fp16) dci.pNext = &enable16;
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
     VkResult dr = vkCreateDevice(chosen, &dci, NULL, &c->device);
     if (dr != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkCreateDevice failed: %d\n", (int)dr); vkDestroyInstance(c->instance, NULL); free(c); return NULL; }
@@ -252,18 +422,18 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     cpi.queueFamilyIndex = qfam; cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     vkCreateCommandPool(c->device, &cpi, NULL, &c->cmd_pool);
-    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256 };
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 };
     VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dpi.maxSets = 64; dpi.poolSizeCount = 1; dpi.pPoolSizes = &dps;
+    dpi.maxSets = 2048; dpi.poolSizeCount = 1; dpi.pPoolSizes = &dps;
     if (vkCreateDescriptorPool(c->device, &dpi, NULL, &c->desc_pool) != VK_SUCCESS) { vk_destroy_ctx(c); return NULL; }
-    VkDescriptorSetLayoutBinding binds[4];
-    for (uint32_t i = 0; i < 4; i++) {
+    VkDescriptorSetLayoutBinding binds[5];
+    for (uint32_t i = 0; i < 5; i++) {
         binds[i].binding = i; binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         binds[i].descriptorCount = 1; binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dslci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dslci.bindingCount = 4; dslci.pBindings = binds;
+    dslci.bindingCount = 5; dslci.pBindings = binds;
     if (vkCreateDescriptorSetLayout(c->device, &dslci, NULL, &g_set_layout) != VK_SUCCESS) { vk_destroy_ctx(c); return NULL; }
     VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(conv_push_t) };
     VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -273,19 +443,36 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     VkPipelineCacheCreateInfo cci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
     vkCreatePipelineCache(c->device, &cci, NULL, &c->pipe_cache);
     c->pipe_conv = make_pipeline(c, conv_comp_spv, sizeof(conv_comp_spv) / 4);
+    c->pipe_conv_tiled = make_pipeline(c, conv_tiled_comp_spv, sizeof(conv_tiled_comp_spv) / 4);
+    c->pipe_conv_int4 = make_pipeline(c, conv_int4_comp_spv, sizeof(conv_int4_comp_spv) / 4);
     c->pipe_ps = make_pipeline(c, pixelshuffle_comp_spv, sizeof(pixelshuffle_comp_spv) / 4);
     c->pipe_relu = make_pipeline(c, relu_comp_spv, sizeof(relu_comp_spv) / 4);
     c->pipe_add = make_pipeline(c, add_comp_spv, sizeof(add_comp_spv) / 4);
     c->pipe_mul = make_pipeline(c, mul_comp_spv, sizeof(mul_comp_spv) / 4);
     c->pipe_clamp = make_pipeline(c, clamp_comp_spv, sizeof(clamp_comp_spv) / 4);
     if (!c->pipe_conv || !c->pipe_ps || !c->pipe_relu || !c->pipe_add || !c->pipe_mul || !c->pipe_clamp) { fprintf(stderr, "[lecnn-vk] pipeline creation failed conv=%p ps=%p relu=%p add=%p mul=%p clamp=%p\n", (void*)c->pipe_conv, (void*)c->pipe_ps, (void*)c->pipe_relu, (void*)c->pipe_add, (void*)c->pipe_mul, (void*)c->pipe_clamp); vk_destroy_ctx(c); return NULL; }
+    {   /* GPU timestamp queries for honest kernel-time measurement */
+        VkQueryPoolCreateInfo qci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        qci.queryType = VK_QUERY_TYPE_TIMESTAMP; qci.queryCount = 2;
+        if (vkCreateQueryPool(c->device, &qci, NULL, &c->time_pool) == VK_SUCCESS)
+            c->timestamp_period_ns = props.limits.timestampPeriod;
+    }
     return c;
 }
 void vk_destroy_ctx(vk_ctx* c) {
     if (!c) return;
+    if (c->batching) vk_batch_end(c);
+    if (c->dl_buf) { vkUnmapMemory(c->device, c->dl_mem); vkDestroyBuffer(c->device, c->dl_buf, NULL); vkFreeMemory(c->device, c->dl_mem, NULL); }
+    for (uint32_t i = 0; i < 16; i++)
+        if (c->stg_buf[i]) { vkUnmapMemory(c->device, c->stg_mem[i]); vkDestroyBuffer(c->device, c->stg_buf[i], NULL); vkFreeMemory(c->device, c->stg_mem[i], NULL); }
+    pend_destroy_all(c);
+    free(c->pend_bufs); free(c->pend_mems);
     if (c->device) vkDeviceWaitIdle(c->device);
     vk_buffer_free_all(c);
+    if (c->time_pool) vkDestroyQueryPool(c->device, c->time_pool, NULL);
     if (c->pipe_conv) vkDestroyPipeline(c->device, c->pipe_conv, NULL);
+    if (c->pipe_conv_tiled) vkDestroyPipeline(c->device, c->pipe_conv_tiled, NULL);
+    if (c->pipe_conv_int4) vkDestroyPipeline(c->device, c->pipe_conv_int4, NULL);
     if (c->pipe_ps) vkDestroyPipeline(c->device, c->pipe_ps, NULL);
     if (c->pipe_relu) vkDestroyPipeline(c->device, c->pipe_relu, NULL);
     if (c->pipe_add) vkDestroyPipeline(c->device, c->pipe_add, NULL);

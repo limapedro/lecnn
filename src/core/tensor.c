@@ -41,6 +41,18 @@ lecnn_status lecnn_tensor_resize(lecnn_tensor* t, int32_t dims, const int64_t* s
     t->data = (float*)calloc(1, t->size_bytes ? t->size_bytes : 1);
     return t->data ? LECNN_OK : LECNN_ERR_OUT_OF_MEMORY;
 }
+lecnn_status lecnn_tensor_resize_nodata(lecnn_tensor* t, int32_t dims, const int64_t* shape) {
+    if (!t || !dims_valid(dims, shape)) return LECNN_ERR_INVALID_ARGUMENT;
+    free(t->data); t->data = NULL;
+    for (int32_t i = 0; i < LECNN_MAX_DIMS; i++) { t->shape[i] = 0; t->strides[i] = 0; }
+    t->dims = dims;
+    for (int32_t i = 0; i < dims; i++) t->shape[i] = shape[i];
+    lecnn_tensor_recompute_strides(t);
+    int64_t n = lecnn_tensor_numel(t);
+    t->size_bytes = (t->dtype == LECNN_I4 || t->dtype == LECNN_FP4)
+        ? (size_t)((n + 1) / 2) : (size_t)n * lecnn_dtype_size(t->dtype);
+    return LECNN_OK;
+}
 void lecnn_tensor_release(lecnn_tensor* t) {
     if (!t) return;
     free(t->data); free(t->scales);
