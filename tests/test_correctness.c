@@ -1010,6 +1010,31 @@ int main(void) {
         if (gvk) lecnn_graph_destroy(gvk);
         lecnn_tensor_release(&tgt);
     }
+    /* 23. ROCm backend: ESPCN graph (conv CPU-fallback + GPU pixelshuffle) vs CPU */
+    {
+        lecnn_graph* rc = NULL; lecnn_graph* rv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = NULL;
+            lecnn_model_build_espcn(&g, 2, 8, 16, 42);
+            fill_input(g, 16, 16);
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_ROCM;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: ROCm backend unavailable (status %d)\n", (int)st); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "ROCm-test CPU runs" : "ROCm backend ESPCN runs");
+            if (pass == 1) printf("  (rocm gpu=%.3f ms device=%s)\n", lecnn_context_last_gpu_ms(ctx), lecnn_context_device_name(ctx));
+            lecnn_context_destroy(ctx);
+            if (pass == 0) rc = g; else rv = g;
+        }
+        if (rc && rv) {
+            double d = maxdiff(&rc->slots[rc->output_slot], &rv->slots[rv->output_slot]);
+            printf("  ROCm CPU-vs-ROCm max diff = %g\n", d);
+            CHECK(d < 1e-4, "ROCm backend ESPCN matches CPU (<1e-4)");
+        }
+        if (rc) lecnn_graph_destroy(rc);
+        if (rv) lecnn_graph_destroy(rv);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);

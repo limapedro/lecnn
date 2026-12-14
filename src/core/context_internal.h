@@ -6,4 +6,5 @@ struct lecnn_context {
     double last_gpu_ms;
     char device_name[160];
     void* vk; /* vk_ctx* when backend==VULKAN */
+    void* rocm; /* rocm_ctx* when backend==ROCM */
 };

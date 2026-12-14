@@ -11,7 +11,7 @@ bench_prof.txt
 
 *.exe
 *.obj
-third_party/
+third_party/rocwmma/.git/
 benchmarks/int4_mapping_tables.txt
 
 tmp_*.onnx
