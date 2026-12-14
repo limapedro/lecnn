@@ -12,6 +12,7 @@ typedef struct vk_buffer {
     struct vk_buffer* next_free; /* pool freelist link when idle */
     int in_use;
     int retired; /* 1=destroy at batch end (dedicated), 2=quarantined suballoc */
+    uint32_t retire_batch; /* batch seq at release; sweepable once that batch completed */
 } vk_buffer;
 vk_ctx* vk_create_ctx(char* name_out, size_t name_cap);
 void vk_destroy_ctx(vk_ctx* ctx);

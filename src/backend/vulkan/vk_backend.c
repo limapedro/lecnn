@@ -77,11 +77,29 @@ struct vk_ctx {
     uint32_t pend_count, pend_cap;
     /* Persistent host-visible staging ring: avoids a buffer+memory alloc
        per transfer (multi-ms on some drivers). Batched uploads rotate slots;
-       if a batch would wrap the ring, it flushes and starts a fresh batch. */
-    VkBuffer stg_buf[16];
-    VkDeviceMemory stg_mem[16];
-    void* stg_ptr[16]; /* permanently mapped at creation (host-coherent) */
-    size_t stg_cap_bytes[16];
+       if a batch would wrap the ring, it flushes (async submit, no wait)
+       and starts a fresh batch. */
+    VkBuffer stg_buf[64];
+    VkDeviceMemory stg_mem[64];
+    void* stg_ptr[64]; /* permanently mapped at creation (host-coherent) */
+    size_t stg_cap_bytes[64];
+    /* Async batch pipeline: flushed batches submit without waiting (bounded
+       depth 4) so CPU recording overlaps GPU execution. Deferred cleanup
+       (timestamps, cmd buffers, descriptor reset, retire sweep) happens in
+       pending_wait_all once the queue is idle. */
+    VkCommandBuffer pend_cmds[4];
+    VkFence pend_fence[4];
+    uint32_t pend_qslot[4];
+    uint32_t pend_seq[4];
+    uint64_t pend_stg_start[4]; /* stg_total when that batch began */
+    uint32_t pending_count;
+    VkFence fences[8];          /* round-robin by batch_seq; pending depth 4 < 8 */
+    uint32_t batch_seq;         /* incremented at every vk_batch_begin */
+    uint32_t cur_batch_seq;
+    uint32_t time_slot;         /* next timestamp pair to hand out (0..7) */
+    uint32_t batch_qslot;
+    uint64_t batch_stg_start;
+    uint64_t stg_total;         /* monotonic staging acquisitions */
     uint32_t stg_next;
     uint32_t uploads_in_batch;
     /* Dedicated HOST_CACHED download staging: reading WC/uncached host
@@ -174,14 +192,39 @@ static void suballoc_return(vk_ctx* c, vk_buffer* b) {
     free(b);
 }
 #define LECNN_POOL_RETIRE_BYTES (256u * 1024u * 1024u)
-static void pool_trim_large_free(vk_ctx* c) {
+static void pool_trim_large_free_above(vk_ctx* c, size_t min_bytes) {
     vk_buffer* b = c->all;
     while (b) {
         vk_buffer* nx = b->next_free;
-        if (!b->in_use && !b->blk && b->size > LECNN_POOL_RETIRE_BYTES) buffer_destroy(c, b);
+        if (!b->in_use && !b->blk && b->size > min_bytes) buffer_destroy(c, b);
         b = nx;
     }
 }
+static void pool_trim_large_free(vk_ctx* c) { pool_trim_large_free_above(c, LECNN_POOL_RETIRE_BYTES); }
+/* Destroy fully-free sub-allocator blocks (free_list coalesced to one chunk
+   covering the block). Safe even with async batches pending: a chunk only
+   re-enters the free list via the retire sweep after its batch completed,
+   so a fully-free block is unreferenced by any submitted command. Returns
+   bytes freed. Lets the OOM path recover without draining the GPU queue. */
+static size_t pool_trim_blocks(vk_ctx* c) {
+    size_t freed = 0;
+    vk_block** pp = &c->blocks;
+    while (*pp) {
+        vk_block* bl = *pp;
+        if (bl->free_list && !bl->free_list->next && bl->free_list->size == bl->cap) {
+            freed += bl->cap;
+            *pp = bl->next;
+            vkDestroyBuffer(c->device, bl->buffer, NULL);
+            vkFreeMemory(c->device, bl->memory, NULL);
+            free(bl->free_list); free(bl);
+            continue;
+        }
+        pp = &bl->next;
+    }
+    return freed;
+}
+static lecnn_status pending_wait_all(vk_ctx* c, int full); /* defined with batch code below */
+static lecnn_status pending_wait_oldest(vk_ctx* c);
 vk_buffer* vk_buffer_acquire(vk_ctx* c, size_t bytes) {
     /* Two tiers:
      * - dedicated buffers (exact-size cache, >64MB or fallback): historical
@@ -213,10 +256,25 @@ vk_buffer* vk_buffer_acquire(vk_ctx* c, size_t bytes) {
     }
     vk_buffer* nb = buffer_create(c, bytes);
     if (!nb) {
-        /* OOM: flush any pending batch (completes its commands), trim cached
-           large buffers, retry once. */
+        /* OOM recovery, cheapest first: drop fully-free sub-allocator blocks
+           (no GPU wait needed), retry; then wait only for the OLDEST pending
+           batch at a time (its fence + retire sweep reclaim its buffers),
+           keeping younger batches running on the GPU. */
+        if (pool_trim_blocks(c) > 0) nb = buffer_create(c, bytes);
+        if (!nb) { pool_trim_large_free(c); nb = buffer_create(c, bytes); } /* cached-but-idle large buffers: safe to destroy anytime */
+        while (!nb && c->pending_count > 0) {
+            if (pending_wait_oldest(c) != LECNN_OK) break;
+            /* the sweep may have returned an exact-fit buffer to the cache */
+            for (vk_buffer* b = c->all; b && !nb; b = b->next_free)
+                if (!b->in_use && !b->blk && b->size == bytes) { b->in_use = 1; nb = b; }
+            if (!nb) nb = buffer_create(c, bytes);
+        }
+    }
+    if (!nb) { /* last resort: full drain as before */
         if (c->batching) vk_batch_end(c);
+        else pending_wait_all(c, 1);
         pool_trim_large_free(c);
+        pool_trim_blocks(c);
         nb = buffer_create(c, bytes);
         if (!nb && bytes <= 64u * 1024u * 1024u) {
             vk_block* bl = block_create(c, 256u * 1024u * 1024u);
@@ -241,26 +299,36 @@ static void buffer_destroy(vk_ctx* c, vk_buffer* b) {
 void vk_buffer_release(vk_ctx* c, vk_buffer* b) {
     if (!b) return;
     if (b->blk) {
-        if (c->batching) { b->retired = 2; return; } /* quarantined until batch end */
+        if (c->batching || c->pending_count) { b->retired = 2; b->retire_batch = c->batching ? c->cur_batch_seq : c->batch_seq; return; }
         suballoc_return(c, b);
         return;
     }
     if (b->size > LECNN_POOL_RETIRE_BYTES) {
-        if (c->batching) { b->retired = 1; return; } /* destroyed at batch end */
+        if (c->batching || c->pending_count) { b->retired = 1; b->retire_batch = c->batching ? c->cur_batch_seq : c->batch_seq; return; }
         buffer_destroy(c, b);
         return;
     }
+    /* <=256MB dedicated: reusable immediately (queue order: any later use is
+       recorded after the last recorded use), matching the original pool. */
     b->in_use = 0;
 }
-static void retire_sweep(vk_ctx* c) {
+/* Reclaim buffers retired by batches with seq <= upto_seq. A buffer's
+   retire_batch is the batch recording its last use, so once that batch's
+   fence has signalled, its memory can be destroyed/reused even while later
+   batches are still pending or being recorded (queue order guarantees the
+   completed batch ran first). */
+static void sweep_retired_up_to(vk_ctx* c, uint32_t upto_seq) {
     vk_buffer* b = c->all;
     while (b) {
         vk_buffer* nx = b->next_free;
-        if (b->retired == 1) buffer_destroy(c, b);
-        else if (b->retired == 2) suballoc_return(c, b);
+        if (b->retired && b->retire_batch <= upto_seq) {
+            if (b->retired == 1) buffer_destroy(c, b);
+            else suballoc_return(c, b);
+        }
         b = nx;
     }
 }
+static void retire_sweep(vk_ctx* c) { sweep_retired_up_to(c, UINT32_MAX); }
 void vk_buffer_free_all(vk_ctx* c) {
     if (!c) return;
     vk_buffer* b = c->all;
@@ -321,34 +389,131 @@ static void pend_destroy_all(vk_ctx* c) {
     }
     c->pend_count = 0;
 }
+/* Submit without waiting: recording of the next batch overlaps GPU work. */
+static lecnn_status submit_async(vk_ctx* c, VkCommandBuffer cmd, VkFence fence) {
+    VkResult er = vkEndCommandBuffer(cmd);
+    if (er != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkEndCommandBuffer failed: %d\n", (int)er); return LECNN_ERR_BACKEND; }
+    vkResetFences(c->device, 1, &fence); /* previous use of this slot was reaped (depth 4 < 8 slots) */
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+    VkResult sr = vkQueueSubmit(c->queue, 1, &si, fence);
+    if (sr != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkQueueSubmit failed: %d\n", (int)sr); return LECNN_ERR_BACKEND; }
+    return LECNN_OK;
+}
+static void reap_one_ts(vk_ctx* c, uint32_t qslot) {
+    if (c->time_pool && c->timestamp_period_ns > 0) {
+        uint64_t ts[2] = { 0, 0 };
+        double seg = 0; /* never accumulate a stale segment on read failure */
+        if (vkGetQueryPoolResults(c->device, c->time_pool, qslot * 2, 2, sizeof(ts), ts,
+                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS && ts[1] >= ts[0])
+            seg = (double)(ts[1] - ts[0]) * c->timestamp_period_ns / 1e6;
+        c->segment_gpu_ms = seg;
+        c->last_gpu_ms += seg;
+    }
+}
+/* Wait for only the oldest pending batch, reap it, and reclaim buffers it
+   retired. Safe mid-batch (see sweep_retired_up_to). Younger pending batches
+   keep running on the GPU while recording resumes. */
+static lecnn_status pending_wait_oldest(vk_ctx* c) {
+    if (!c || !c->pending_count) return LECNN_OK;
+    VkFence f = c->pend_fence[0];
+    if (vkWaitForFences(c->device, 1, &f, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return LECNN_ERR_BACKEND;
+    reap_one_ts(c, c->pend_qslot[0]);
+    vkFreeCommandBuffers(c->device, c->cmd_pool, 1, &c->pend_cmds[0]);
+    uint32_t seqdone = c->pend_seq[0];
+    for (uint32_t i = 1; i < c->pending_count; i++) {
+        c->pend_cmds[i - 1] = c->pend_cmds[i];
+        c->pend_fence[i - 1] = c->pend_fence[i];
+        c->pend_qslot[i - 1] = c->pend_qslot[i];
+        c->pend_seq[i - 1] = c->pend_seq[i];
+        c->pend_stg_start[i - 1] = c->pend_stg_start[i];
+    }
+    c->pending_count--;
+    sweep_retired_up_to(c, seqdone);
+    pool_trim_blocks(c);
+    return LECNN_OK;
+}
+/* Reap finished pending batches (caller has idled the queue). Timestamps and
+   cmd buffers are always safe to reclaim. Descriptor-pool reset and the
+   retire sweep are NOT safe mid-batch (the in-progress batch_cmd already
+   recorded descriptor sets / may still reference quarantined buffers), so
+   those only run on a full reap while not batching. */
+static void pending_reap(vk_ctx* c, int full) {
+    for (uint32_t i = 0; i < c->pending_count; i++) {
+        reap_one_ts(c, c->pend_qslot[i]);
+        vkFreeCommandBuffers(c->device, c->cmd_pool, 1, &c->pend_cmds[i]);
+    }
+    c->pending_count = 0;
+    if (full) {
+        pend_destroy_all(c);
+        vkResetDescriptorPool(c->device, c->desc_pool, 0);
+        retire_sweep(c);
+        pool_trim_blocks(c); /* hand fully-free blocks' VRAM back to the driver */
+        pool_trim_large_free_above(c, LECNN_POOL_RETIRE_BYTES); /* bound cross-execute retention of huge buffers */
+    }
+}
+static lecnn_status pending_wait_all(vk_ctx* c, int full) {
+    if (!c) return LECNN_ERR_BACKEND;
+    if (c->pending_count) {
+        if (vkQueueWaitIdle(c->queue) != VK_SUCCESS) return LECNN_ERR_BACKEND;
+    }
+    pending_reap(c, full);
+    return LECNN_OK;
+}
 lecnn_status vk_batch_begin(vk_ctx* c) {
     if (!c || c->batching) return LECNN_ERR_BACKEND;
+    if (c->pending_count >= 4) { /* defensive bound (flush enforces depth 2) */
+        lecnn_status st = pending_wait_oldest(c);
+        if (st != LECNN_OK) return st;
+    }
+    if (!c->pending_count)
+        vkResetDescriptorPool(c->device, c->desc_pool, 0); /* no live cmd references sets now */
     c->batch_cmd = begin_cmd(c);
     if (!c->batch_cmd) return LECNN_ERR_BACKEND;
     c->batching = 1;
     c->uploads_in_batch = 0;
-    if (c->time_pool) vkCmdResetQueryPool(c->batch_cmd, c->time_pool, 0, 2);
-    if (c->time_pool) vkCmdWriteTimestamp(c->batch_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->time_pool, 0);
+    c->cur_batch_seq = ++c->batch_seq;
+    c->batch_qslot = c->time_slot;
+    c->time_slot = (c->time_slot + 1) % 8;
+    c->batch_stg_start = c->stg_total;
+    if (c->time_pool) vkCmdResetQueryPool(c->batch_cmd, c->time_pool, c->batch_qslot * 2, 2);
+    if (c->time_pool) vkCmdWriteTimestamp(c->batch_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->time_pool, c->batch_qslot * 2);
     return LECNN_OK;
 }
-lecnn_status vk_batch_end(vk_ctx* c) {
-    if (!c || !c->batching) return LECNN_OK;
+/* Submit the in-progress batch async and move it to the pending queue. */
+static lecnn_status submit_current_batch(vk_ctx* c) {
+    if (c->pending_count >= 1) { /* depth 1: deeper pipelines pin too much VRAM at 720p (OOM drains) */
+        lecnn_status st = pending_wait_oldest(c);
+        if (st != LECNN_OK) return st;
+    }
+    if (c->time_pool) vkCmdWriteTimestamp(c->batch_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->time_pool, c->batch_qslot * 2 + 1);
+    VkFence fence = c->fences[c->cur_batch_seq & 7];
+    lecnn_status st = submit_async(c, c->batch_cmd, fence);
+    if (st != LECNN_OK) return st;
+    c->pend_cmds[c->pending_count] = c->batch_cmd;
+    c->pend_fence[c->pending_count] = fence;
+    c->pend_qslot[c->pending_count] = c->batch_qslot;
+    c->pend_seq[c->pending_count] = c->cur_batch_seq;
+    c->pend_stg_start[c->pending_count] = c->batch_stg_start;
+    c->pending_count++;
+    c->batch_cmd = VK_NULL_HANDLE;
     c->batching = 0;
     c->uploads_in_batch = 0;
-    if (c->time_pool) vkCmdWriteTimestamp(c->batch_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->time_pool, 1);
-    lecnn_status st = submit_wait(c, c->batch_cmd);
-    c->batch_cmd = VK_NULL_HANDLE;
-    if (st == LECNN_OK && c->time_pool && c->timestamp_period_ns > 0) {
-        uint64_t ts[2] = { 0, 0 };
-        if (vkGetQueryPoolResults(c->device, c->time_pool, 0, 2, sizeof(ts), ts,
-                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] >= ts[0])
-            c->segment_gpu_ms = (double)(ts[1] - ts[0]) * c->timestamp_period_ns / 1e6;
-        c->last_gpu_ms += c->segment_gpu_ms;
-    }
-    pend_destroy_all(c);
-    vkResetDescriptorPool(c->device, c->desc_pool, 0);
-    if (st == LECNN_OK) retire_sweep(c);
-    return st;
+    return LECNN_OK;
+}
+/* End the current batch and submit it async, then immediately begin a new
+   batch so host recording overlaps GPU execution of the flushed work. */
+static lecnn_status batch_flush_async(vk_ctx* c) {
+    lecnn_status st = submit_current_batch(c);
+    if (st != LECNN_OK) return st;
+    return vk_batch_begin(c);
+}
+lecnn_status vk_batch_end(vk_ctx* c) {
+    if (!c) return LECNN_ERR_BACKEND;
+    lecnn_status st = LECNN_OK;
+    if (c->batching) st = submit_current_batch(c);
+    lecnn_status wst = pending_wait_all(c, 1); /* final wait: readback may follow */
+    return st != LECNN_OK ? st : wst;
 }
 double vk_last_gpu_ms(vk_ctx* c) { return c ? c->last_gpu_ms : 0.0; }
 void vk_timing_reset(vk_ctx* c) { if (c) c->last_gpu_ms = 0.0; }
@@ -367,8 +532,17 @@ static void batch_barrier(VkCommandBuffer cmd) {
         0, 1, &mb, 0, NULL, 0, NULL);
 }
 /* Returns a mapped staging slot with capacity >= bytes (grows on demand). */
+#define LECNN_STG_RING 64
 static void* staging_acquire(vk_ctx* c, uint32_t* slot_out, size_t bytes) {
-    uint32_t slot = c->stg_next++ % 16;
+    /* Host-write hazard: a slot used by a still-running async batch must not
+       be overwritten (memcpy below races the GPU's reads of the copy source).
+       Reuse only happens after RING acquisitions; wait for just the oldest
+       pending batches (fence + per-batch retire sweep, safe mid-batch). */
+    while (c->pending_count && (c->stg_total - c->pend_stg_start[0] >= LECNN_STG_RING)) {
+        if (pending_wait_oldest(c) != LECNN_OK) break;
+    }
+    uint32_t slot = (uint32_t)(c->stg_total++ % LECNN_STG_RING);
+    c->stg_next = (uint32_t)c->stg_total;
     *slot_out = slot;
     if (c->stg_cap_bytes[slot] < bytes) {
         if (c->stg_buf[slot]) { vkUnmapMemory(c->device, c->stg_mem[slot]); vkDestroyBuffer(c->device, c->stg_buf[slot], NULL); vkFreeMemory(c->device, c->stg_mem[slot], NULL); c->stg_buf[slot] = VK_NULL_HANDLE; c->stg_ptr[slot] = NULL; }
@@ -389,10 +563,8 @@ static void* staging_acquire(vk_ctx* c, uint32_t* slot_out, size_t bytes) {
 }
 lecnn_status vk_upload(vk_ctx* c, vk_buffer* dst, const void* host, size_t bytes) {
     if (!bytes) return LECNN_OK;
-    if (c->batching && c->uploads_in_batch >= 16) { /* ring would wrap: flush, restart batch */
-        lecnn_status bst = vk_batch_end(c);
-        if (bst != LECNN_OK) return bst;
-        bst = vk_batch_begin(c);
+    if (c->batching && c->uploads_in_batch >= 32) { /* async flush; recording continues in a fresh batch */
+        lecnn_status bst = batch_flush_async(c);
         if (bst != LECNN_OK) return bst;
     }
     uint32_t slot;
@@ -418,6 +590,9 @@ lecnn_status vk_copy_region(vk_ctx* c, vk_buffer* dst, size_t dst_off, const vk_
 lecnn_status vk_download(vk_ctx* c, const vk_buffer* src, void* host, size_t bytes) {
     if (c->batching) { /* host readback requires completed submission */
         lecnn_status bst = vk_batch_end(c);
+        if (bst != LECNN_OK) return bst;
+    } else if (c->pending_count) {
+        lecnn_status bst = pending_wait_all(c, 1);
         if (bst != LECNN_OK) return bst;
     }
     if (!bytes) return LECNN_OK;
@@ -477,7 +652,9 @@ static lecnn_status dispatch(vk_ctx* c, VkPipeline pipe, vk_buffer* b0, vk_buffe
     vkCmdDispatch(cmd, gx, gy, gz);
     if (c->batching) return LECNN_OK; /* descriptor pool reset at batch end */
     lecnn_status st = submit_wait(c, cmd);
-    vkResetDescriptorPool(c->device, c->desc_pool, 0);
+    /* queue is idle now, so any async-pending batches are done too: full reap
+       (incl. descriptor-pool reset) is safe here. */
+    pending_wait_all(c, 1);
     return st;
 }
 VkDescriptorSetLayout g_set_layout = VK_NULL_HANDLE;
@@ -890,8 +1067,12 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 };
     VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dpi.maxSets = 2048; dpi.poolSizeCount = 1; dpi.pPoolSizes = &dps;
+    dpi.maxSets = 8192; dpi.poolSizeCount = 1; dpi.pPoolSizes = &dps; /* async batches defer resets: sets accumulate across pending batches */
     if (vkCreateDescriptorPool(c->device, &dpi, NULL, &c->desc_pool) != VK_SUCCESS) { vk_destroy_ctx(c); return NULL; }
+    for (uint32_t i = 0; i < 8; i++) {
+        VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (vkCreateFence(c->device, &fi, NULL, &c->fences[i]) != VK_SUCCESS) { vk_destroy_ctx(c); return NULL; }
+    }
     VkDescriptorSetLayoutBinding binds[5];
     for (uint32_t i = 0; i < 5; i++) {
         binds[i].binding = i; binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -955,7 +1136,7 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     if (!c->pipe_conv || !c->pipe_ps || !c->pipe_relu || !c->pipe_add || !c->pipe_mul || !c->pipe_clamp || !c->pipe_bias) { fprintf(stderr, "[lecnn-vk] pipeline creation failed (conv/ps/relu/add/mul/clamp/bias)\n"); vk_destroy_ctx(c); return NULL; }
     {   /* GPU timestamp queries for honest kernel-time measurement */
         VkQueryPoolCreateInfo qci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
-        qci.queryType = VK_QUERY_TYPE_TIMESTAMP; qci.queryCount = 2;
+        qci.queryType = VK_QUERY_TYPE_TIMESTAMP; qci.queryCount = 16; /* 8 start/stop pairs for async batches */
         if (vkCreateQueryPool(c->device, &qci, NULL, &c->time_pool) == VK_SUCCESS)
             c->timestamp_period_ns = props.limits.timestampPeriod;
     }
@@ -964,13 +1145,15 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
 void vk_destroy_ctx(vk_ctx* c) {
     if (!c) return;
     if (c->batching) vk_batch_end(c);
+    else pending_wait_all(c, 1);
     if (c->dl_buf) { vkUnmapMemory(c->device, c->dl_mem); vkDestroyBuffer(c->device, c->dl_buf, NULL); vkFreeMemory(c->device, c->dl_mem, NULL); }
-    for (uint32_t i = 0; i < 16; i++)
+    for (uint32_t i = 0; i < LECNN_STG_RING; i++)
         if (c->stg_buf[i]) { vkUnmapMemory(c->device, c->stg_mem[i]); vkDestroyBuffer(c->device, c->stg_buf[i], NULL); vkFreeMemory(c->device, c->stg_mem[i], NULL); }
     pend_destroy_all(c);
     free(c->pend_bufs); free(c->pend_mems);
     if (c->device) vkDeviceWaitIdle(c->device);
     vk_buffer_free_all(c);
+    for (uint32_t i = 0; i < 8; i++) if (c->fences[i]) vkDestroyFence(c->device, c->fences[i], NULL);
     if (c->time_pool) vkDestroyQueryPool(c->device, c->time_pool, NULL);
     if (c->pipe_conv) vkDestroyPipeline(c->device, c->pipe_conv, NULL);
     if (c->pipe_conv_tiled) vkDestroyPipeline(c->device, c->pipe_conv_tiled, NULL);
