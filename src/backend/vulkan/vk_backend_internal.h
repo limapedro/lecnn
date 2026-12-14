@@ -49,6 +49,8 @@ lecnn_status vk_dispatch_add(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer*
 lecnn_status vk_dispatch_mul(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count);
 lecnn_status vk_dispatch_clamp(vk_ctx* ctx, vk_buffer* buf, uint64_t count, float lo, float hi);
 lecnn_status vk_dispatch_bias_add(vk_ctx* ctx, vk_buffer* data, vk_buffer* bias, uint64_t count, uint32_t hw);
+lecnn_status vk_dispatch_convert_f32_to_f16(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count);
+lecnn_status vk_dispatch_convert_f16_to_f32(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count);
 /* INT4xINT8 coop GEMM (Wave64/subgroup64 only): packedW = int4 nibbles 8/word,
  * act = int8 [K,N], out = int32 scratch [M,N]. Then dequant_i32 epilogue. */
 lecnn_status vk_dispatch_gemm_int4_coop(vk_ctx* ctx, vk_buffer* packedW, vk_buffer* act,

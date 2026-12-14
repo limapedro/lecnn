@@ -19,6 +19,8 @@
 #include "mul_comp_spv.h"
 #include "clamp_comp_spv.h"
 #include "bias_add_comp_spv.h"
+#include "convert_f32_to_f16_comp_spv.h"
+#include "convert_f16_to_f32_comp_spv.h"
 
 struct vk_ctx {
     VkInstance instance;
@@ -29,7 +31,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_int4, pipe_dequant, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_int4, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias;
     int has_coop_matrix;
     uint32_t subgroup_size;
     VkQueryPool time_pool;
@@ -393,6 +395,17 @@ lecnn_status vk_dispatch_conv_gemm_int4(vk_ctx* c, vk_buffer* packedW, vk_buffer
     return dispatch(c, c->pipe_conv_gemm_int4, packedW, act, NULL, outI32, NULL, &p, sizeof(p),
                     (cout / 64), (hwout / 64), 1);
 }
+typedef struct { uint32_t count; } convert_push_t;
+lecnn_status vk_dispatch_convert_f32_to_f16(vk_ctx* c, vk_buffer* in, vk_buffer* out, uint64_t count) {
+    if (!c->pipe_convert32) return LECNN_ERR_UNSUPPORTED;
+    convert_push_t p = { (uint32_t)count };
+    return dispatch(c, c->pipe_convert32, in, NULL, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+}
+lecnn_status vk_dispatch_convert_f16_to_f32(vk_ctx* c, vk_buffer* in, vk_buffer* out, uint64_t count) {
+    if (!c->pipe_convert16) return LECNN_ERR_UNSUPPORTED;
+    convert_push_t p = { (uint32_t)count };
+    return dispatch(c, c->pipe_convert16, in, NULL, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+}
 typedef struct { uint32_t count; uint32_t hw; float act_scale; uint32_t relu; } dequant_push_t;
 lecnn_status vk_dispatch_dequant_i32(vk_ctx* c, vk_buffer* acc, vk_buffer* wscales, vk_buffer* bias,
                                      vk_buffer* out, uint64_t count, uint32_t hw, float act_scale, uint32_t relu) {
@@ -579,6 +592,10 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     if (has_coop) c->pipe_gemm_int4 = make_pipeline(c, gemm_int4_coop_tiled64_comp_spv, sizeof(gemm_int4_coop_tiled64_comp_spv) / 4);
     if (has_coop && has_fp16) c->pipe_conv_gemm_f16 = make_pipeline(c, gemm_conv_f16_tiled64_comp_spv, sizeof(gemm_conv_f16_tiled64_comp_spv) / 4);
     if (has_coop) c->pipe_conv_gemm_int4 = make_pipeline(c, gemm_int4_conv_tiled64_comp_spv, sizeof(gemm_int4_conv_tiled64_comp_spv) / 4);
+    if (has_fp16) {
+        c->pipe_convert32 = make_pipeline(c, convert_f32_to_f16_comp_spv, sizeof(convert_f32_to_f16_comp_spv) / 4);
+        c->pipe_convert16 = make_pipeline(c, convert_f16_to_f32_comp_spv, sizeof(convert_f16_to_f32_comp_spv) / 4);
+    }
     c->pipe_dequant = make_pipeline(c, dequant_i32_comp_spv, sizeof(dequant_i32_comp_spv) / 4);
     if (!c->pipe_conv || !c->pipe_ps || !c->pipe_relu || !c->pipe_add || !c->pipe_mul || !c->pipe_clamp || !c->pipe_bias) { fprintf(stderr, "[lecnn-vk] pipeline creation failed (conv/ps/relu/add/mul/clamp/bias)\n"); vk_destroy_ctx(c); return NULL; }
     {   /* GPU timestamp queries for honest kernel-time measurement */
@@ -616,6 +633,8 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_gemm_int4) vkDestroyPipeline(c->device, c->pipe_gemm_int4, NULL);
     if (c->pipe_conv_gemm_f16) vkDestroyPipeline(c->device, c->pipe_conv_gemm_f16, NULL);
     if (c->pipe_conv_gemm_int4) vkDestroyPipeline(c->device, c->pipe_conv_gemm_int4, NULL);
+    if (c->pipe_convert32) vkDestroyPipeline(c->device, c->pipe_convert32, NULL);
+    if (c->pipe_convert16) vkDestroyPipeline(c->device, c->pipe_convert16, NULL);
     if (c->pipe_dequant) vkDestroyPipeline(c->device, c->pipe_dequant, NULL);
     if (c->pipe_cache) vkDestroyPipelineCache(c->device, c->pipe_cache, NULL);
     if (c->layout) vkDestroyPipelineLayout(c->device, c->layout, NULL);

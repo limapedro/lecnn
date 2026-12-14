@@ -619,6 +619,79 @@ int main(void) {
         if (ic3) lecnn_graph_destroy(ic3);
         if (iv3) lecnn_graph_destroy(iv3);
     }
+    /* 16. FP16 chaining: F32 in -> FP16 conv (out F16) -> FP16 1x1 conv (out F32) */
+    {
+        lecnn_graph* fc = NULL; lecnn_graph* fv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 64, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 71; lecnn_tensor_fill_random(&g->slots[in], 0.3f, &sd);
+            g->input_slot = in;
+            uint32_t cur = in;
+            /* conv1: 3x3 F16 weights, F16 output slot */
+            {
+                int64_t ws[4] = {64, 64, 3, 3};
+                uint32_t wi = lecnn_graph_add_weight(g, LECNN_F16, 4, ws);
+                lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+                lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+                uint32_t s2 = 73; lecnn_tensor_fill_random(&wf, 0.05f, &s2);
+                uint16_t* h = (uint16_t*)g->slots[wi].data;
+                int64_t n = lecnn_tensor_numel(&wf);
+                for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(wf.data[i]);
+                lecnn_tensor_release(&wf);
+                int64_t bs[4] = {64, 1, 1, 1};
+                uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+                uint32_t o = lecnn_graph_add_slot(g);
+                g->slots[o].dtype = LECNN_F16;
+                lecnn_node nd; memset(&nd, 0, sizeof(nd));
+                nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = cur;
+                nd.weight = wi; nd.bias = bi; nd.output = o;
+                nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 1; nd.groups = 1; nd.relu = 1;
+                lecnn_graph_add_node(g, &nd);
+                cur = o;
+            }
+            /* conv2: 1x1 F16 weights, F32 output */
+            {
+                int64_t ws[4] = {64, 64, 1, 1};
+                uint32_t wi = lecnn_graph_add_weight(g, LECNN_F16, 4, ws);
+                lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+                lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+                uint32_t s2 = 79; lecnn_tensor_fill_random(&wf, 0.05f, &s2);
+                uint16_t* h = (uint16_t*)g->slots[wi].data;
+                int64_t n = lecnn_tensor_numel(&wf);
+                for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(wf.data[i]);
+                lecnn_tensor_release(&wf);
+                int64_t bs[4] = {64, 1, 1, 1};
+                uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+                uint32_t o = lecnn_graph_add_slot(g);
+                lecnn_node nd; memset(&nd, 0, sizeof(nd));
+                nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = cur;
+                nd.weight = wi; nd.bias = bi; nd.output = o;
+                nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 0; nd.groups = 1; nd.relu = 1;
+                lecnn_graph_add_node(g, &nd);
+                cur = o;
+            }
+            g->output_slot = cur;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: FP16 chain Vulkan unavailable\n"); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "FP16 chain CPU runs" : "FP16 chain Vulkan runs");
+            if (pass == 1) printf("  (gpu=%.3f ms)\n", lecnn_context_last_gpu_ms(ctx));
+            lecnn_context_destroy(ctx);
+            if (pass == 0) fc = g; else fv = g;
+        }
+        if (fc && fv) {
+            double d = maxdiff(&fc->slots[fc->output_slot], &fv->slots[fv->output_slot]);
+            printf("  FP16 chain CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-2, "Vulkan FP16 chain matches CPU oracle (<1e-2)");
+        }
+        if (fc) lecnn_graph_destroy(fc);
+        if (fv) lecnn_graph_destroy(fv);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);
