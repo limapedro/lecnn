@@ -823,6 +823,35 @@ int main(void) {
         lecnn_tensor_release(&tgt);
         lecnn_graph_destroy(g);
     }
+    /* 20. ESRGAN generator graph (RRDB x2, scale2): CPU vs Vulkan forward */
+    {
+        lecnn_graph* ec = NULL; lecnn_graph* ev = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = NULL;
+            lecnn_model_build_esrgan(&g, 2, 16, 2, 42);
+            lecnn_tensor* in = &g->slots[g->input_slot];
+            int64_t ish[4] = {1, 3, 16, 16};
+            lecnn_tensor_resize(in, 4, ish);
+            uint32_t sd = 107; lecnn_tensor_fill_random(in, 0.3f, &sd);
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: ESRGAN Vulkan unavailable\n"); lecnn_graph_destroy(g); g = NULL; break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "ESRGAN CPU runs" : "ESRGAN Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) ec = g; else ev = g;
+        }
+        if (ec && ev) {
+            lecnn_tensor* co = &ec->slots[ec->output_slot];
+            CHECK(co->shape[1] == 3 && co->shape[2] == 32 && co->shape[3] == 32, "ESRGAN output shape 1x3x32x32");
+            double d = maxdiff(co, &ev->slots[ev->output_slot]);
+            printf("  ESRGAN CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-4, "Vulkan ESRGAN forward matches CPU (<1e-4)");
+        }
+        if (ec) lecnn_graph_destroy(ec);
+        if (ev) lecnn_graph_destroy(ev);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);

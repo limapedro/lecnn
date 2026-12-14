@@ -146,6 +146,90 @@ lecnn_status lecnn_model_add_residual_block(lecnn_graph* g, uint32_t input,
     *out_slot = o;
     return st;
 }
+static lecnn_status add_leaky(lecnn_graph* g, uint32_t in, float alpha, uint32_t* out_slot) {
+    uint32_t o = lecnn_graph_add_slot(g);
+    lecnn_node nd; memset(&nd, 0, sizeof(nd));
+    nd.op = LECNN_OP_LEAKY_RELU; nd.input_count = 1; nd.inputs[0] = in;
+    nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.alpha = alpha;
+    *out_slot = o;
+    return lecnn_graph_add_node(g, &nd);
+}
+static lecnn_status add_add(lecnn_graph* g, uint32_t a, uint32_t b, uint32_t* out_slot) {
+    uint32_t o = lecnn_graph_add_slot(g);
+    lecnn_node nd; memset(&nd, 0, sizeof(nd));
+    nd.op = LECNN_OP_ADD; nd.input_count = 2; nd.inputs[0] = a; nd.inputs[1] = b;
+    nd.weight = nd.bias = UINT32_MAX; nd.output = o;
+    *out_slot = o;
+    return lecnn_graph_add_node(g, &nd);
+}
+lecnn_status lecnn_model_add_rrdb_block(lecnn_graph* g, uint32_t input,
+                                        uint32_t channels, float beta, float leak,
+                                        uint32_t* seed, uint32_t* out_slot) {
+    if (!g || !seed || !out_slot || !channels) return LECNN_ERR_INVALID_ARGUMENT;
+    uint32_t x1, x2, x3, x4, x5, cc, cur;
+    lecnn_status st;
+    st = add_conv_g(g, input, channels, channels, 3, 1, 0, &x1, seed);
+    if (st) return st;
+    st = add_leaky(g, x1, leak, &x1); if (st) return st;
+    st = lecnn_graph_add_concat(g, input, x1, &cc); if (st) return st;
+    st = add_conv_g(g, cc, 2 * channels, channels, 3, 1, 0, &x2, seed); if (st) return st;
+    st = add_leaky(g, x2, leak, &x2); if (st) return st;
+    st = lecnn_graph_add_concat(g, cc, x2, &cc); if (st) return st;
+    st = add_conv_g(g, cc, 3 * channels, channels, 3, 1, 0, &x3, seed); if (st) return st;
+    st = add_leaky(g, x3, leak, &x3); if (st) return st;
+    st = lecnn_graph_add_concat(g, cc, x3, &cc); if (st) return st;
+    st = add_conv_g(g, cc, 4 * channels, channels, 3, 1, 0, &x4, seed); if (st) return st;
+    st = add_leaky(g, x4, leak, &x4); if (st) return st;
+    st = lecnn_graph_add_concat(g, cc, x4, &cc); if (st) return st;
+    st = add_conv_g(g, cc, 5 * channels, channels, 3, 1, 0, &x5, seed); if (st) return st;
+    /* fold residual scale beta into conv5 weights/bias: out = input + beta*x5 */
+    {
+        lecnn_node* last = &g->nodes[g->node_count - 1];
+        lecnn_tensor* w = &g->slots[last->weight];
+        for (int64_t i = 0; i < lecnn_tensor_numel(w); i++) w->data[i] *= beta;
+        if (last->bias != UINT32_MAX) {
+            lecnn_tensor* b = &g->slots[last->bias];
+            for (int64_t i = 0; i < lecnn_tensor_numel(b); i++) b->data[i] *= beta;
+        }
+    }
+    (void)cur;
+    return add_add(g, input, x5, out_slot);
+}
+lecnn_status lecnn_model_build_esrgan(lecnn_graph** out, uint32_t scale,
+                                      uint32_t channels, uint32_t blocks,
+                                      uint32_t seed) {
+    if (!out || (scale != 2 && scale != 4) || !channels) return LECNN_ERR_INVALID_ARGUMENT;
+    lecnn_graph* g = lecnn_graph_create(); if (!g) return LECNN_ERR_OUT_OF_MEMORY;
+    uint32_t s = seed ? seed : 4242u;
+    uint32_t in = lecnn_graph_add_slot(g);
+    int64_t ish[4] = { 1, 3, 1, 1 };
+    lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+    g->input_slot = in;
+    uint32_t head, cur;
+    lecnn_status st = add_conv_g(g, in, 3, channels, 3, 1, 0, &head, &s);
+    cur = head;
+    for (uint32_t i = 0; !st && i < blocks; i++)
+        st = lecnn_model_add_rrdb_block(g, cur, channels, 0.2f, 0.2f, &s, &cur);
+    if (!st) st = add_conv_g(g, cur, channels, channels, 3, 1, 0, &cur, &s);
+    if (!st) st = add_add(g, head, cur, &cur);
+    uint32_t stages = (scale == 4) ? 2 : 1;
+    for (uint32_t i = 0; !st && i < stages; i++) {
+        uint32_t up;
+        st = add_conv_g(g, cur, channels, channels * 4, 3, 1, 0, &up, &s);
+        if (st) break;
+        uint32_t o = lecnn_graph_add_slot(g);
+        lecnn_node nd; memset(&nd, 0, sizeof(nd));
+        nd.op = LECNN_OP_PIXELSHUFFLE; nd.input_count = 1; nd.inputs[0] = up;
+        nd.weight = nd.bias = UINT32_MAX; nd.output = o; nd.upscale = 2;
+        st = lecnn_graph_add_node(g, &nd);
+        cur = o;
+    }
+    if (!st) st = add_conv_g(g, cur, channels, 3, 3, 1, 0, &cur, &s);
+    if (st) { lecnn_graph_destroy(g); return st; }
+    g->output_slot = cur;
+    *out = g;
+    return LECNN_OK;
+}
 lecnn_status lecnn_model_build_residual_sr(lecnn_graph** out, uint32_t scale,
                                            uint32_t channels, uint32_t blocks,
                                            uint32_t seed) {

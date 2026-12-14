@@ -38,6 +38,20 @@ lecnn_status lecnn_model_add_residual_block(lecnn_graph* g, uint32_t input,
 lecnn_status lecnn_model_build_residual_sr(lecnn_graph** out, uint32_t scale,
                                            uint32_t channels, uint32_t blocks,
                                            uint32_t seed);
+
+/* Append one ESRGAN RRDB block (5 convs, dense concats, residual scale beta
+ * folded into the last conv's weights):
+ *   out = x + beta * Conv3x3(concat(x, lrelu(conv), lrelu(conv), ...))        */
+lecnn_status lecnn_model_add_rrdb_block(lecnn_graph* g, uint32_t input,
+                                        uint32_t channels, float beta, float leak,
+                                        uint32_t* seed, uint32_t* out_slot);
+
+/* ESRGAN generator (inference graph):
+ * Conv(3->C) [RRDB x N] Conv(C->C) +skip Conv/PixelShuffle x log2(scale)
+ * Conv(C->3). scale must be 2 or 4. Deterministic seeded weights. */
+lecnn_status lecnn_model_build_esrgan(lecnn_graph** out, uint32_t scale,
+                                      uint32_t channels, uint32_t blocks,
+                                      uint32_t seed);
 #ifdef __cplusplus
 }
 #endif
