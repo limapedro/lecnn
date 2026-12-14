@@ -82,9 +82,51 @@ void lecnn_adamw_step(lecnn_adamw* o, float* p, const float* g) {
 }
 
 /* ---------------- graph trainer ---------------- */
+float lecnn_mse_loss_grad(const float* pred, const float* target, int64_t n, float* grad_out) {
+    if (!pred || !target || n <= 0) return 0.0f;
+    double s = 0;
+    for (int64_t i = 0; i < n; i++) { float d = pred[i] - target[i]; s += (double)d * d; if (grad_out) grad_out[i] = 2.0f * d / (float)n; }
+    return (float)(s / n);
+}
+float lecnn_charbonnier_loss_grad(const float* pred, const float* target, int64_t n, float eps, float* grad_out) {
+    if (!pred || !target || n <= 0) return 0.0f;
+    double s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        float d = pred[i] - target[i];
+        float denom = sqrtf(d * d + eps * eps);
+        s += denom;
+        if (grad_out) grad_out[i] = d / denom / (float)n;
+    }
+    return (float)(s / n);
+}
+float lecnn_ragan_loss_grad(const float* Cr, const float* Cf, int64_t n,
+                            int for_discriminator, float* grad_Cr, float* grad_Cf) {
+    if (!Cr || !Cf || n <= 0) return 0.0f;
+    double s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        float diff = Cr[i] - Cf[i];               /* >0: real relatively more real */
+        float ad = fabsf(diff);
+        float sp_neg = log1pf(expf(-ad)) + (diff < 0 ? -diff : 0.0f); /* softplus(-diff) */
+        float sp_pos = log1pf(expf(-ad)) + (diff > 0 ? diff : 0.0f);  /* softplus(+diff) */
+        float p = 1.0f / (1.0f + expf(-diff));    /* sigmoid(-diff) */
+        if (for_discriminator) {
+            s += 2.0 * sp_neg;
+            if (grad_Cr) grad_Cr[i] = -2.0f * p / (float)n;
+            if (grad_Cf) grad_Cf[i] = 2.0f * p / (float)n;
+        } else {
+            s += 2.0 * sp_pos;
+            if (grad_Cr) grad_Cr[i] = 2.0f * (1.0f - p) / (float)n;
+            if (grad_Cf) grad_Cf[i] = -2.0f * (1.0f - p) / (float)n;
+        }
+    }
+    return (float)(s / n);
+}
+
 struct lecnn_trainer {
     lecnn_graph* graph;
     uint32_t nslots;
+    lecnn_loss_kind loss_kind;
+    float loss_eps;
     lecnn_adamw** opts;    /* per weight/bias slot, NULL otherwise */
     float** masters;       /* FP32 master weights per param slot */
     float** pgrads;        /* FP32 param grads per param slot */
@@ -163,8 +205,14 @@ void lecnn_trainer_destroy(lecnn_trainer* tr) {
     free(tr);
 }
 
-float lecnn_trainer_step(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tensor* target) {
-    if (!tr || !ctx || !target || !target->data) return -1.0f;
+void lecnn_trainer_set_loss(lecnn_trainer* tr, lecnn_loss_kind kind, float eps) {
+    if (!tr) return;
+    tr->loss_kind = kind;
+    tr->loss_eps = eps > 0 ? eps : 1e-3f;
+}
+static float trainer_accumulate_impl(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tensor* target, const float* grad_out) {
+    if (!tr || !ctx || (target == NULL) == (grad_out == NULL)) return -1.0f;
+    if (target && !target->data) return -1.0f;
     lecnn_graph* g = tr->graph;
     /* pack masters -> compute slots */
     for (uint32_t s = 0; s < tr->nslots; s++) {
@@ -187,10 +235,19 @@ float lecnn_trainer_step(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tens
     float* out_f32 = slot_as_f32(out_t, &tmp_out);
     if (!out_f32) return -1.0f;
     int64_t on = lecnn_tensor_numel(out_t);
-    if (on != lecnn_tensor_numel(target)) { lecnn_tensor_release(&tmp_out); return -1.0f; }
+    if (target && on != lecnn_tensor_numel(target)) { lecnn_tensor_release(&tmp_out); return -1.0f; }
     float* gout = ensure_grad(tr, g->output_slot);
     if (!gout) { lecnn_tensor_release(&tmp_out); return -1.0f; }
-    float loss = lecnn_l1_loss_grad(out_f32, target->data, on, gout);
+    float loss = 0.0f;
+    if (grad_out) {
+        memcpy(gout, grad_out, (size_t)on * sizeof(float));
+    } else if (tr->loss_kind == LECNN_LOSS_MSE) {
+        loss = lecnn_mse_loss_grad(out_f32, target->data, on, gout);
+    } else if (tr->loss_kind == LECNN_LOSS_CHARBONNIER) {
+        loss = lecnn_charbonnier_loss_grad(out_f32, target->data, on, tr->loss_eps, gout);
+    } else {
+        loss = lecnn_l1_loss_grad(out_f32, target->data, on, gout);
+    }
 
     /* reverse traversal */
     for (uint32_t ni = g->node_count; ni-- > 0;) {
@@ -302,12 +359,31 @@ float lecnn_trainer_step(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tens
         lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act);
     }
     lecnn_tensor_release(&tmp_out);
-    /* optimizer step on masters, zero param grads */
+    return loss;
+}
+
+float lecnn_trainer_accumulate(lecnn_trainer* tr, lecnn_context* ctx,
+                               const lecnn_tensor* target, const float* grad_out) {
+    return trainer_accumulate_impl(tr, ctx, target, grad_out);
+}
+void lecnn_trainer_apply(lecnn_trainer* tr) {
+    if (!tr) return;
     for (uint32_t s = 0; s < tr->nslots; s++) {
         if (!tr->masters[s]) continue;
-        int64_t n = lecnn_tensor_numel(&g->slots[s]);
+        int64_t n = lecnn_tensor_numel(&tr->graph->slots[s]);
         lecnn_adamw_step(tr->opts[s], tr->masters[s], tr->pgrads[s]);
         memset(tr->pgrads[s], 0, (size_t)n * sizeof(float));
     }
+}
+const float* lecnn_trainer_input_grad(const lecnn_trainer* tr, int64_t* numel_out) {
+    if (!tr) return NULL;
+    uint32_t s = tr->graph->input_slot;
+    if (numel_out) *numel_out = tr->grad_n[s];
+    return tr->grads[s];
+}
+float lecnn_trainer_step(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tensor* target) {
+    float loss = trainer_accumulate_impl(tr, ctx, target, NULL);
+    if (loss < 0) return loss;
+    lecnn_trainer_apply(tr);
     return loss;
 }

@@ -48,6 +48,30 @@ typedef struct lecnn_trainer lecnn_trainer;
 lecnn_trainer* lecnn_trainer_create(lecnn_graph* graph, float lr, float weight_decay);
 void lecnn_trainer_destroy(lecnn_trainer* tr);
 float lecnn_trainer_step(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tensor* target);
+
+typedef enum lecnn_loss_kind {
+    LECNN_LOSS_L1 = 0,
+    LECNN_LOSS_MSE = 1,
+    LECNN_LOSS_CHARBONNIER = 2,
+} lecnn_loss_kind;
+void lecnn_trainer_set_loss(lecnn_trainer* tr, lecnn_loss_kind kind, float eps);
+/* Forward+backward accumulating param grads WITHOUT the optimizer step.
+ * Exactly one of target / grad_out must be non-NULL: target seeds the loss
+ * gradient; grad_out (numel = output numel) seeds externally (GAN chaining). */
+float lecnn_trainer_accumulate(lecnn_trainer* tr, lecnn_context* ctx,
+                               const lecnn_tensor* target, const float* grad_out);
+void lecnn_trainer_apply(lecnn_trainer* tr); /* AdamW step + zero param grads */
+/* Grad wrt the graph input from the last accumulate (NULL if none). */
+const float* lecnn_trainer_input_grad(const lecnn_trainer* tr, int64_t* numel_out);
+
+/* Loss helpers (grad_out may be NULL). */
+float lecnn_mse_loss_grad(const float* pred, const float* target, int64_t n, float* grad_out);
+float lecnn_charbonnier_loss_grad(const float* pred, const float* target, int64_t n, float eps, float* grad_out);
+/* Relativistic average GAN (RaGAN) losses over per-element scores Cr, Cf.
+ * for_discriminator=1: L_D = 2*mean(softplus(-(Cr-Cf))); else
+ * L_G = 2*mean(softplus(Cr-Cf)). Fills grads wrt Cr/Cf (either may be NULL). */
+float lecnn_ragan_loss_grad(const float* Cr, const float* Cf, int64_t n,
+                            int for_discriminator, float* grad_Cr, float* grad_Cf);
 #ifdef __cplusplus
 }
 #endif

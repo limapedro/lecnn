@@ -852,6 +852,99 @@ int main(void) {
         if (ec) lecnn_graph_destroy(ec);
         if (ev) lecnn_graph_destroy(ev);
     }
+    /* 21. RaGAN alternating training smoke test (tiny ESRGAN-G + patch-D) */
+    {
+        lecnn_graph* G = NULL;
+        lecnn_model_build_esrgan(&G, 2, 8, 1, 42);
+        lecnn_tensor* gin = &G->slots[G->input_slot];
+        int64_t gish[4] = {1, 3, 16, 16};
+        lecnn_tensor_resize(gin, 4, gish);
+        uint32_t gsd = 109; lecnn_tensor_fill_random(gin, 0.5f, &gsd);
+        /* HR target: nearest x2 */
+        lecnn_tensor hr; memset(&hr, 0, sizeof(hr));
+        lecnn_tensor_create(&hr, LECNN_F32, 4, (int64_t[]){1, 3, 32, 32});
+        for (int64_t c = 0; c < 3; c++)
+            for (int64_t y = 0; y < 32; y++)
+                for (int64_t x = 0; x < 32; x++)
+                    hr.data[((c * 32) + y) * 32 + x] = gin->data[((c * 16) + y / 2) * 16 + x / 2];
+        /* D graph: conv3->16 relu, conv16->16 relu, conv16->1 (score map) */
+        lecnn_graph* D = lecnn_graph_create();
+        uint32_t din = lecnn_graph_add_slot(D);
+        int64_t dish[4] = {1, 3, 32, 32};
+        lecnn_tensor_create(&D->slots[din], LECNN_F32, 4, dish);
+        D->input_slot = din;
+        uint32_t dcur = din, dseed = 113;
+        const struct { uint32_t cin, cout, relu; } dl[3] = { {3, 16, 1}, {16, 16, 1}, {16, 1, 0} };
+        for (int li = 0; li < 3; li++) {
+            lecnn_graph_add_conv(D, dcur, dl[li].cin, dl[li].cout, 3, 1, dl[li].relu, &dseed, &dcur);
+        }
+        D->output_slot = dcur;
+
+        /* GAN stability: D lr < G lr, adversarial term weighted 0.1 vs L1 fidelity.
+         * (Unweighted RaGAN on this toy setup saturates D and diverges G —
+         *  real ESRGAN training adds many more stabilizers; this is a smoke test.) */
+        lecnn_trainer* trG = lecnn_trainer_create(G, 0.003f, 0.0f);
+        lecnn_trainer* trD = lecnn_trainer_create(D, 0.001f, 0.0f);
+        lecnn_context* ctx = NULL;
+        lecnn_context_create(&ctx, LECNN_BACKEND_CPU);
+        int ok = (trG && trD && ctx);
+        double d_first = 0, d_last = 0, g_first = 0, l1_first = 0, l1_last = 0;
+        const int ITERS = 30;
+        float* fake = (float*)malloc((size_t)3 * 32 * 32 * 4);
+        float* Cr = (float*)malloc((size_t)32 * 32 * 4);
+        float* Cf = (float*)malloc((size_t)32 * 32 * 4);
+        float* gCrD = (float*)malloc((size_t)32 * 32 * 4);
+        float* gCfD = (float*)malloc((size_t)32 * 32 * 4);
+        float* gCfG = (float*)malloc((size_t)32 * 32 * 4);
+        float* gCrG = (float*)malloc((size_t)32 * 32 * 4);
+        for (int it = 0; ok && it < ITERS; it++) {
+            /* G forward (fake) */
+            if (lecnn_graph_forward_save(ctx, G) != LECNN_OK) { ok = 0; break; }
+            memcpy(fake, G->slots[G->output_slot].data, (size_t)3 * 32 * 32 * 4);
+            /* D scores: real */
+            memcpy(D->slots[din].data, hr.data, (size_t)3 * 32 * 32 * 4);
+            if (lecnn_graph_forward_save(ctx, D) != LECNN_OK) { ok = 0; break; }
+            memcpy(Cr, D->slots[D->output_slot].data, (size_t)32 * 32 * 4);
+            /* D scores: fake */
+            memcpy(D->slots[din].data, fake, (size_t)3 * 32 * 32 * 4);
+            if (lecnn_graph_forward_save(ctx, D) != LECNN_OK) { ok = 0; break; }
+            memcpy(Cf, D->slots[D->output_slot].data, (size_t)32 * 32 * 4);
+            float dl = lecnn_ragan_loss_grad(Cr, Cf, 32 * 32, 1, gCrD, gCfD);
+            float gl = lecnn_ragan_loss_grad(Cr, Cf, 32 * 32, 0, gCrG, gCfG);
+            /* D update: accumulate real + fake, apply */
+            memcpy(D->slots[din].data, hr.data, (size_t)3 * 32 * 32 * 4);
+            if (lecnn_trainer_accumulate(trD, ctx, NULL, gCrD) < 0) { ok = 0; break; }
+            memcpy(D->slots[din].data, fake, (size_t)3 * 32 * 32 * 4);
+            if (lecnn_trainer_accumulate(trD, ctx, NULL, gCfD) < 0) { ok = 0; break; }
+            int64_t ign = 0;
+            const float* d_in_grad = lecnn_trainer_input_grad(trD, &ign);
+            float* ggrad = (float*)malloc((size_t)ign * sizeof(float));
+            memcpy(ggrad, d_in_grad, (size_t)ign * sizeof(float));
+            for (int64_t gi = 0; gi < ign; gi++) ggrad[gi] *= 0.1f; /* lambda_gan */
+            lecnn_trainer_apply(trD);
+            /* G update: L1 fidelity + adversarial (grad wrt fake image = D input grad) */
+            float l1 = lecnn_trainer_accumulate(trG, ctx, &hr, NULL);
+            if (l1 < 0) { free(ggrad); ok = 0; break; }
+            if (lecnn_trainer_accumulate(trG, ctx, NULL, ggrad) < 0) { free(ggrad); ok = 0; break; }
+            free(ggrad);
+            lecnn_trainer_apply(trG);
+            if (it % 10 == 0) printf("  gan it=%d D=%.4f G=%.4f L1=%.4f\n", it, dl, gl, l1);
+            if (it == 0) { d_first = dl; g_first = gl; l1_first = l1; }
+            if (it >= ITERS - 10) { d_last += dl / 10.0; l1_last += l1 / 10.0; }
+            if (!isfinite(dl) || !isfinite(gl) || !isfinite(l1)) { ok = 0; break; }
+        }
+        printf("  GAN smoke: D loss first=%.4f last10=%.4f | G ragan first=%.4f | G L1 first=%.4f last10=%.4f\n",
+               d_first, d_last, g_first, l1_first, l1_last);
+        CHECK(ok, "RaGAN alternating steps run without error");
+        CHECK(ok && l1_last > 0 && l1_last < l1_first, "GAN training: G L1 fidelity improves");
+        free(fake); free(Cr); free(Cf); free(gCrD); free(gCfD); free(gCfG); free(gCrG);
+        if (ctx) lecnn_context_destroy(ctx);
+        lecnn_trainer_destroy(trG);
+        lecnn_trainer_destroy(trD);
+        lecnn_tensor_release(&hr);
+        lecnn_graph_destroy(G);
+        lecnn_graph_destroy(D);
+    }
     if (gc) lecnn_graph_destroy(gc);
     if (gv) lecnn_graph_destroy(gv);
     printf(fails ? "\n%d FAILURES\n" : "\nALL TESTS PASSED\n", fails);
