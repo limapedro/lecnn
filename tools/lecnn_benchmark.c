@@ -484,6 +484,67 @@ static lecnn_status run_esrgan(int64_t W, int64_t H, int iters, int fp16) {
     lecnn_graph_destroy(g);
     return st;
 }
+/* INT8 weights x INT8 activations 3x3 conv 64->64 @128x128 via coop GEMM. */
+static lecnn_status run_int8_3x3(int iters, double* avg_ms) {
+    lecnn_graph* g = lecnn_graph_create();
+    uint32_t in = lecnn_graph_add_slot(g);
+    int64_t ish[4] = { 1, 64, 128, 128 };
+    lecnn_tensor_create(&g->slots[in], LECNN_I8, 4, ish);
+    uint32_t seed = 99;
+    {
+        int64_t n = lecnn_tensor_numel(&g->slots[in]);
+        int8_t* q = (int8_t*)g->slots[in].data;
+        for (int64_t i = 0; i < n; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            float v = ((float)((seed >> 8) & 0xFFFFFFu) / 16777216.0f * 2.0f - 1.0f) * 0.5f;
+            long iv = lroundf(v / 0.01f);
+            if (iv > 127) iv = 127; if (iv < -127) iv = -127;
+            q[i] = (int8_t)iv;
+        }
+        g->slots[in].scales = (float*)malloc(sizeof(float));
+        g->slots[in].scales[0] = 0.01f;
+        g->slots[in].num_scales = 1;
+        g->slots[in].flags |= LECNN_TENSOR_HAS_SCALES;
+    }
+    g->input_slot = in;
+    int64_t ws[4] = { 64, 64, 3, 3 };
+    uint32_t wi = lecnn_graph_add_weight(g, LECNN_I8, 4, ws);
+    {
+        lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+        lecnn_tensor_create(&wf, LECNN_F32, 4, ws);
+        lecnn_tensor_fill_random(&wf, 0.08f, &seed);
+        g->slots[wi].scales = (float*)malloc(64 * sizeof(float));
+        lecnn_quantize_int8_per_channel(wf.data, lecnn_tensor_numel(&wf), 64,
+                                        (int8_t*)g->slots[wi].data, g->slots[wi].scales);
+        g->slots[wi].num_scales = 64;
+        g->slots[wi].flags |= LECNN_TENSOR_HAS_SCALES;
+        lecnn_tensor_release(&wf);
+    }
+    int64_t bs[4] = { 64, 1, 1, 1 };
+    uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, bs);
+    uint32_t o = lecnn_graph_add_slot(g);
+    lecnn_node nd; memset(&nd, 0, sizeof(nd));
+    nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+    nd.weight = wi; nd.bias = bi; nd.output = o;
+    nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 1; nd.groups = 1; nd.relu = 1;
+    lecnn_graph_add_node(g, &nd);
+    g->output_slot = o;
+    lecnn_context* ctx = NULL;
+    lecnn_status st = lecnn_context_create(&ctx, LECNN_BACKEND_VULKAN);
+    if (st) { lecnn_graph_destroy(g); return st; }
+    double tot = 0;
+    for (int i = 0; i < iters; i++) {
+        st = lecnn_graph_execute(ctx, g);
+        if (st) break;
+        tot += lecnn_context_last_execute_ms(ctx);
+    }
+    *avg_ms = iters ? tot / iters : 0;
+    printf("%-8s %-9s device=%-38s avg %.3f ms/iter (wall) gpu=%.3f ms (INT8xINT8 3x3 conv 64->64 @128x128)\n",
+           "vulkan", "int8i8", lecnn_context_device_name(ctx), *avg_ms, lecnn_context_last_gpu_ms(ctx));
+    lecnn_context_destroy(ctx);
+    lecnn_graph_destroy(g);
+    return st;
+}
 int main(int argc, char** argv) {
     int iters = 20;
     for (int i = 1; i + 1 < argc; i++) if (!strcmp(argv[i], "--iters")) iters = atoi(argv[i + 1]);
@@ -506,6 +567,7 @@ int main(int argc, char** argv) {
     if (run_f16_3x3_be(LECNN_BACKEND_VULKAN, iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_int4_1x1_k(iters, &b, 1) != LECNN_OK) printf("Vulkan unavailable.\n");
     if (run_int4_1x1_k(iters, &b, 3) != LECNN_OK) printf("Vulkan unavailable.\n");
+    if (run_int8_3x3(iters, &b) != LECNN_OK) printf("Vulkan unavailable.\n");
     printf("-- ESRGAN end-to-end --\n");
     if (run_esrgan(1280, 720, 2, 0) != LECNN_OK) printf("ESRGAN FP32 unavailable.\n");
     if (run_esrgan(1280, 720, 2, 1) != LECNN_OK) printf("ESRGAN FP16 unavailable.\n");
