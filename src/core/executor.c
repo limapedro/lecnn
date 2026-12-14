@@ -344,6 +344,15 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             if (!sbuf || vk_upload(vk, sbuf, w->scales, (size_t)w->shape[0] * 4) != LECNN_OK) return LECNN_ERR_BACKEND;
                             w->device_buffer2 = sbuf;
                         }
+                        if (in->dtype == LECNN_I8 && nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
+                            in->shape[0] == 1 && in->scales && in->num_scales >= 1) {
+                            lecnn_status fs = vk_dispatch_conv_gemm_int4_fused(vk, wpbuf, cinbuf, sbuf, bbuf4, coutbuf,
+                                (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                                (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
+                                nd->pad_h, nd->pad_w, in->scales[0], nd->relu);
+                            if (fs == LECNN_OK) break;
+                            if (fs != LECNN_ERR_UNSUPPORTED) return fs;
+                        }
                         if (in->dtype == LECNN_I8) { /* INT4xINT8 coop-matrix GEMM path (1x1) */
                             uint32_t M4 = (uint32_t)w->shape[0], K4 = (uint32_t)in->shape[1];
                             uint32_t HW4 = (uint32_t)(in->shape[2] * in->shape[3]);

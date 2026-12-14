@@ -12,13 +12,30 @@
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer PackedW { uint w_data[]; };
 layout(set = 0, binding = 1) readonly buffer Act { int8_t b_data[]; };
-layout(set = 0, binding = 3) buffer CBuf { int c_data[]; };
+layout(set = 0, binding = 2) readonly buffer WScales { float ws_data[]; };
+layout(set = 0, binding = 3) readonly buffer Bias { float bias_data[]; };
+layout(set = 0, binding = 4) buffer CBuf { float c_data[]; };
 layout(push_constant) uniform Push {
     uint cout, hwout, ktot;
     uint cin, hin, win, hout, wout;
     uint kh, kw;
     int pad_h, pad_w;
+    float act_scale;
+    uint relu;
 } p;
+
+/* Direct accumulator epilogue (wave32 mapping): dequantize + bias + relu. */
+void epilogue(coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc, uint row0, uint col0) {
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint rbase = row0 + (lane >> 4u);
+    uint cbase = col0 + (lane & 15u);
+    for (uint i = 0u; i < 8u; i++) {
+        uint r = rbase + 2u * i;
+        float v = float(acc[int(i)]) * (p.act_scale * ws_data[r]) + bias_data[r];
+        if (p.relu != 0u && v < 0.0) v = 0.0;
+        c_data[r * p.hwout + cbase] = v;
+    }
+}
 
 shared int8_t As[64 * 80];
 shared int8_t Bs[64 * 80];
@@ -92,8 +109,8 @@ void main() {
         }
         barrier();
     }
-    coopMatStore(acc00, c_data, m0 * p.hwout + sm * p.hwout + n0 + sn, p.hwout, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc01, c_data, m0 * p.hwout + sm * p.hwout + n0 + sn + 16u, p.hwout, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc10, c_data, m0 * p.hwout + (sm + 16u) * p.hwout + n0 + sn, p.hwout, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc11, c_data, m0 * p.hwout + (sm + 16u) * p.hwout + n0 + sn + 16u, p.hwout, gl_CooperativeMatrixLayoutRowMajor);
+    epilogue(acc00, m0 + sm, n0 + sn);
+    epilogue(acc01, m0 + sm, n0 + sn + 16u);
+    epilogue(acc10, m0 + sm + 16u, n0 + sn);
+    epilogue(acc11, m0 + sm + 16u, n0 + sn + 16u);
 }
