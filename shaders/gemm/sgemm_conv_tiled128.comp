@@ -48,7 +48,7 @@ void main() {
         for (uint idx = tid; idx < 2048u; idx += 256u) {
             uint m = idx >> 4;
             uint k = idx & 15u;
-            As[m * 20u + k] = (k0 + k < p.ktot) ? w_data[(m0 + m) * p.ktot + k0 + k] : 0.0;
+            As[m * 20u + k] = (m0 + m < p.cout && k0 + k < p.ktot) ? w_data[(m0 + m) * p.ktot + k0 + k] : 0.0;
         }
         /* B tile [16][64] gathered */
         for (uint idx = tid; idx < 1024u; idx += 256u) {
@@ -97,11 +97,11 @@ void main() {
         barrier();
     }
     for (uint i = 0; i < 8u; i++) {
-        float bias = b_data[m0 + ty + i];
+        float bias = (m0 + ty + i < p.cout) ? b_data[m0 + ty + i] : 0.0;
         for (uint j = 0; j < 4u; j++) {
             float v = acc[i][j] + bias;
             if (p.relu != 0u && v < 0.0) v = 0.0;
-            c_data[(m0 + ty + i) * p.hwout + n0 + tx + j] = v;
+            if (m0 + ty + i < p.cout && n0 + tx + j < p.hwout) c_data[(m0 + ty + i) * p.hwout + n0 + tx + j] = v;
         }
     }
 }
