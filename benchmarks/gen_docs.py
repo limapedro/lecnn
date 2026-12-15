@@ -24,7 +24,7 @@ lines += ['', '## Reading', '',
 open('docs/OP_BENCH.md', 'w').write('\n'.join(lines))
 print('wrote docs/OP_BENCH.md')
 
-models = json.load(open('benchmarks/results_models30.json'))
+models = [r for r in json.load(open('benchmarks/results_models30.json')) if r.get('status') == 'ok']
 ml = ['', '## Measured results (bench_models.py, RX 7600, FP32)', '',
       '| model | torch ms | lecnn wall ms | lecnn GPU ms | checksum match |',
       '|---|---:|---:|---:|---|']

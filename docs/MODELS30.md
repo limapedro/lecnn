@@ -73,31 +73,31 @@ Results land in `benchmarks/results_models30.json`.
 
 | model | torch ms | lecnn wall ms | lecnn GPU ms | checksum match |
 |---|---:|---:|---:|---|
-| alexnet | 2.438 | 8.792 | 7.943 | True |
-| convnext_tiny | 12.413 | 27.876 | 23.139 | True |
-| deeplabv3_resnet50 | 435.408 | 53.878 | 43.605 | True |
-| densenet121 | 14.463 | 53.849 | 40.885 | True |
-| dncnn | 0.896 | 1.230 | 0.640 | True |
-| edsr_lite | 0.924 | 2.927 | 1.345 | True |
-| efficientnet_b0 | 10.125 | 9.519 | 8.086 | True |
-| espcn_x4 | 0.470 | 2.252 | 0.559 | True |
-| esrgan_g | 20.263 | 154.243 | 152.374 | True |
-| fast_style | 38.160 | 84.649 | 79.950 | True |
-| fcn_resnet50 | 250.135 | 42.158 | 31.984 | True |
-| googlenet | 6.393 | 10.570 | 9.479 | True |
-| lraspp_mobilenet_v3_large | 8.066 | 8.479 | 5.040 | True |
-| mnasnet0_5 | 5.230 | 2.870 | 1.936 | True |
-| mobilenet_v2 | 5.698 | 4.440 | 3.499 | True |
-| mobilenet_v3_small | 5.987 | 3.521 | 2.257 | True |
-| regnet_y_400mf | 8.629 | 6.193 | 5.009 | True |
-| resnet18 | 2.400 | 6.631 | 5.723 | True |
-| resnet50 | 6.308 | 17.662 | 16.914 | True |
-| shufflenet_v2_x1_0 | 7.071 | 3.254 | 2.180 | True |
-| squeezenet1_1 | 2.392 | 2.618 | 2.002 | True |
-| srcnn | 0.424 | 1.714 | 0.932 | True |
-| unet_small | 2.660 | 6.492 | 5.515 | True |
-| vgg16_bn | 6.681 | 27.285 | 26.196 | True |
-| wide_resnet50_2 | 7.752 | 37.742 | 36.895 | True |
-| yolov5_tiny | 1.091 | 1.529 | 0.755 | True |
+| alexnet | 2.432 | 5.407 | 4.753 | True |
+| convnext_tiny | 12.064 | 22.963 | 21.377 | True |
+| deeplabv3_resnet50 | 398.906 | 46.874 | 37.768 | True |
+| densenet121 | 13.201 | 26.046 | 14.550 | True |
+| dncnn | 1.382 | 1.149 | 0.634 | True |
+| edsr_lite | 0.898 | 2.964 | 1.366 | True |
+| efficientnet_b0 | 7.940 | 7.398 | 5.833 | True |
+| espcn_x4 | 0.487 | 2.076 | 0.385 | True |
+| esrgan_g | 19.958 | 60.075 | 57.997 | True |
+| fast_style | 41.297 | 189.585 | 104.031 | True |
+| fcn_resnet50 | 233.650 | 30.617 | 24.902 | True |
+| googlenet | 6.133 | 7.803 | 6.565 | True |
+| lraspp_mobilenet_v3_large | 6.274 | 7.160 | 3.829 | True |
+| mnasnet0_5 | 5.270 | 2.720 | 1.720 | True |
+| mobilenet_v2 | 6.214 | 4.165 | 3.136 | True |
+| mobilenet_v3_small | 4.767 | 2.777 | 1.727 | True |
+| regnet_y_400mf | 8.293 | 5.121 | 3.919 | True |
+| resnet18 | 2.715 | 4.533 | 3.873 | True |
+| resnet50 | 5.872 | 13.169 | 12.272 | True |
+| shufflenet_v2_x1_0 | 6.248 | 3.041 | 1.813 | True |
+| squeezenet1_1 | 2.057 | 2.025 | 1.366 | True |
+| srcnn | 0.459 | 1.589 | 0.917 | True |
+| unet_small | 4.005 | 5.508 | 4.573 | True |
+| vgg16_bn | 6.029 | 15.990 | 15.171 | True |
+| wide_resnet50_2 | 7.599 | 29.751 | 26.342 | True |
+| yolov5_tiny | 1.110 | 1.321 | 0.600 | True |
 
 Not yet converting (detection postprocess: ReduceMin/ReduceMax/NMS-area ops): ssdlite320_mobilenet_v3_large, fasterrcnn_mobilenet_v3_large_320_fpn, fcos_resnet50_fpn, retinanet_resnet50_fpn_v2. Backbones/heads convert; postprocessing does not.

@@ -75,8 +75,17 @@ def main():
     name, task, builder, c, h, w = reg[0]
     torch.manual_seed(0)
     model = builder()
+    if "--pretrained" in sys.argv:
+        sd_path = os.path.join(bm.TMP, "resnet18_pretrained.pt")
+        if os.path.exists(sd_path):
+            model.load_state_dict(torch.load(sd_path, map_location="cpu"))
+            print(f"loaded pretrained weights from {sd_path}")
+        else:
+            print("pretrained file not found, using random init")
     x_np = bm.pattern_input(c, h, w)
     onnx_path = os.path.join(bm.TMP, f"{name}.onnx")
+    if "--pretrained" in sys.argv and os.path.exists(onnx_path):
+        os.remove(onnx_path)  # cached export has random weights
     if not os.path.exists(onnx_path):
         torch.onnx.export(model.to("cpu").eval(), torch.tensor(x_np), onnx_path,
                           input_names=["input"], output_names=["output"],
@@ -120,6 +129,23 @@ def main():
     print(f"{name} {mode}: torch {t_ms:.3f}ms sum={t_sum:.6g} | lecnn-q wall={l_wall:.3f}ms gpu={l_gpu:.3f}ms "
           f"sum={l_sum:.6g} rel_err={rel:.2e} match={rel < 1e-2}")
     print(f"  file: {qpath} ({os.path.getsize(qpath)//1024} KiB)")
+    if "--pretrained" in sys.argv:
+        # full-logit comparison on the pattern input via --dump
+        dump = qpath + ".bin"
+        env = dict(os.environ)
+        env["PATH"] = os.path.join(ROOT, "build", "Release") + ";" + env.get("PATH", "")
+        subprocess.run([bm.RUNNER, qpath, "1", str(c), str(h), str(w), "1", f"--dump={dump}"],
+                       capture_output=True, text=True, env=env, timeout=300)
+        lq = np.fromfile(dump, dtype=np.float32)
+        tq = t_sum  # placeholder
+        model.eval()
+        with torch.no_grad():
+            out = model(torch.tensor(x_np, device=bm.DEVICE)).detach().cpu().numpy().reshape(-1)
+        if lq.size == out.size:
+            cos = float(np.dot(lq, out) / (np.linalg.norm(lq) * np.linalg.norm(out) + 1e-12))
+            agree = int(np.argmax(lq) == np.argmax(out))
+            print(f"  pretrained logit compare: cosine={cos:.6f} top1_agree={agree} "
+                  f"maxabsdiff={np.abs(lq - out).max():.4f} torch_top1={out.argmax()} lecnn_top1={lq.argmax()}")
     return 0
 
 

@@ -385,9 +385,13 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         /* Quantized weights: fused INT8 GEMM when acts are INT8 and
                            eligible; otherwise dequantize weights to FP32 scratch
                            (tiny kernel) and run the fast FP32 kernels. */
+                        /* 3x3 stride-1 quantized convs go dequantize->FP32 Winograd
+                           (measured faster than coop INT8 GEMM at ResNet shapes);
+                           fused INT8 GEMM serves 1x1 and other kernels. */
                         int fused_ok = in->dtype == LECNN_I8 && nd->kernel_h <= 1 && nd->kernel_w <= 1 &&
                             nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
-                            in->shape[0] == 1 && in->scales && in->num_scales >= 1 && w->scales;
+                            in->shape[0] == 1 && in->scales && in->num_scales >= 1 && w->scales &&
+                            !(w->shape[2] == 3 && w->shape[3] == 3);
                         if (!fused_ok && w->scales && w->num_scales >= (uint32_t)w->shape[0]) {
                             if (in->dtype == LECNN_I8) {
                                 scratch_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);

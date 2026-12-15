@@ -11,18 +11,18 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.28582000522874296,
-  "torch_sum": -2291.754753540037,
+  "torch_ms": 0.21490000071935356,
+  "torch_sum": 4133.9757908503525,
   "torch_shape": [
    1,
    64,
    128,
    128
   ],
-  "lecnn_wall_ms": 2.697,
-  "lecnn_gpu_ms": 0.347,
-  "lecnn_sum": -2291.7549,
-  "sum_rel_err": 6.390734544382574e-08,
+  "lecnn_wall_ms": 2.464,
+  "lecnn_gpu_ms": 0.357,
+  "lecnn_sum": 4133.9752,
+  "sum_rel_err": 1.4292545059039285e-07,
   "match": true
  },
  {
@@ -37,18 +37,18 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.15053999959491193,
-  "torch_sum": 1508.6910704504699,
+  "torch_ms": 0.1523599959909916,
+  "torch_sum": -4750.984491552226,
   "torch_shape": [
    1,
    64,
    128,
    128
   ],
-  "lecnn_wall_ms": 2.984,
-  "lecnn_gpu_ms": 0.572,
-  "lecnn_sum": 1508.6903,
-  "sum_rel_err": 5.106747729620927e-07,
+  "lecnn_wall_ms": 2.767,
+  "lecnn_gpu_ms": 0.518,
+  "lecnn_sum": -4750.9847,
+  "sum_rel_err": 4.387464831773321e-08,
   "match": true
  },
  {
@@ -63,18 +63,18 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.28867999790236354,
-  "torch_sum": -3102.2994989939034,
+  "torch_ms": 0.285360001726076,
+  "torch_sum": 2836.5300696669146,
   "torch_shape": [
    1,
    128,
    128,
    128
   ],
-  "lecnn_wall_ms": 5.895,
-  "lecnn_gpu_ms": 1.625,
-  "lecnn_sum": -3102.3046,
-  "sum_rel_err": 1.6442661639188853e-06,
+  "lecnn_wall_ms": 5.131,
+  "lecnn_gpu_ms": 1.295,
+  "lecnn_sum": 2836.5321,
+  "sum_rel_err": 7.157805612463957e-07,
   "match": true
  },
  {
@@ -89,18 +89,18 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.1104000024497509,
-  "torch_sum": 23874.669687299058,
+  "torch_ms": 0.10793999535962939,
+  "torch_sum": -15692.624702962115,
   "torch_shape": [
    1,
    64,
    128,
    128
   ],
-  "lecnn_wall_ms": 2.13,
-  "lecnn_gpu_ms": 0.045,
-  "lecnn_sum": 23874.669,
-  "sum_rel_err": 2.878779330375033e-08,
+  "lecnn_wall_ms": 2.192,
+  "lecnn_gpu_ms": 0.156,
+  "lecnn_sum": -15692.624,
+  "sum_rel_err": 4.479570045908425e-08,
   "match": true
  },
  {
@@ -115,18 +115,18 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.33420000108890235,
-  "torch_sum": 912.807203249773,
+  "torch_ms": 0.33662000205367804,
+  "torch_sum": 21420.136635019444,
   "torch_shape": [
    1,
    64,
    128,
    128
   ],
-  "lecnn_wall_ms": 2.789,
-  "lecnn_gpu_ms": 0.356,
-  "lecnn_sum": 912.80837,
-  "sum_rel_err": 1.2782000654723e-06,
+  "lecnn_wall_ms": 2.53,
+  "lecnn_gpu_ms": 0.353,
+  "lecnn_sum": 21420.137,
+  "sum_rel_err": 1.7039132900807297e-08,
   "match": true
  },
  {
@@ -140,20 +140,7 @@
   ],
   "export": "ok",
   "convert": "ok",
-  "status": "ok",
-  "torch_ms": 0.10742000304162502,
-  "torch_sum": 991416.217001244,
-  "torch_shape": [
-   1,
-   64,
-   256,
-   256
-  ],
-  "lecnn_wall_ms": 9.613,
-  "lecnn_gpu_ms": 1.335,
-  "lecnn_sum": 991416.26,
-  "sum_rel_err": 4.3371043676549966e-08,
-  "match": true
+  "status": "run failed: RuntimeError: lecnn_run failed rc=3221225477: [lecnn-vk] subgroup query: size=64 stages=0x3fff ops=0x6ff\n[lecnn-vk] subgroupSize=64\n[lecnn-vk] ext: subgroup_size_control=1 coop_maint1=1 int_dot_product=1\n[lecnn-vk] AMD Radeon RX 7600: shaderFloat16=1 shaderInt8=1 cooperative_matrix=1 coop_matrix2=0\n[lecnn-vk] subgroup_size_control: min=32 max=64 stages=0xf0\n"
  },
  {
   "name": "leakyrelu",
@@ -166,20 +153,7 @@
   ],
   "export": "ok",
   "convert": "ok",
-  "status": "ok",
-  "torch_ms": 0.1116400002501905,
-  "torch_sum": 776684.5762399863,
-  "torch_shape": [
-   1,
-   64,
-   256,
-   256
-  ],
-  "lecnn_wall_ms": 8.903,
-  "lecnn_gpu_ms": 1.338,
-  "lecnn_sum": 776684.62,
-  "sum_rel_err": 5.6342065992887865e-08,
-  "match": true
+  "status": "run failed: RuntimeError: lecnn_run failed rc=3221225477: [lecnn-vk] subgroup query: size=64 stages=0x3fff ops=0x6ff\n[lecnn-vk] subgroupSize=64\n[lecnn-vk] ext: subgroup_size_control=1 coop_maint1=1 int_dot_product=1\n[lecnn-vk] AMD Radeon RX 7600: shaderFloat16=1 shaderInt8=1 cooperative_matrix=1 coop_matrix2=0\n[lecnn-vk] subgroup_size_control: min=32 max=64 stages=0xf0\n"
  },
  {
   "name": "sigmoid",
@@ -192,20 +166,7 @@
   ],
   "export": "ok",
   "convert": "ok",
-  "status": "ok",
-  "torch_ms": 0.1485800021328032,
-  "torch_sum": 2078105.5372659266,
-  "torch_shape": [
-   1,
-   64,
-   256,
-   256
-  ],
-  "lecnn_wall_ms": 9.055,
-  "lecnn_gpu_ms": 1.301,
-  "lecnn_sum": 2078105.5,
-  "sum_rel_err": 1.7932643906301184e-08,
-  "match": true
+  "status": "run failed: RuntimeError: lecnn_run failed rc=3221225477: [lecnn-vk] subgroup query: size=64 stages=0x3fff ops=0x6ff\n[lecnn-vk] subgroupSize=64\n[lecnn-vk] ext: subgroup_size_control=1 coop_maint1=1 int_dot_product=1\n[lecnn-vk] AMD Radeon RX 7600: shaderFloat16=1 shaderInt8=1 cooperative_matrix=1 coop_matrix2=0\n[lecnn-vk] subgroup_size_control: min=32 max=64 stages=0xf0\n"
  },
  {
   "name": "silu",
@@ -219,7 +180,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.14805999817326665,
+  "torch_ms": 0.12651999713853002,
   "torch_sum": 282516.5082768202,
   "torch_shape": [
    1,
@@ -227,8 +188,8 @@
    256,
    256
   ],
-  "lecnn_wall_ms": 9.915,
-  "lecnn_gpu_ms": 1.638,
+  "lecnn_wall_ms": 8.769,
+  "lecnn_gpu_ms": 1.4,
   "lecnn_sum": 282516.53,
   "sum_rel_err": 7.68917185676605e-08,
   "match": true
@@ -245,7 +206,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.11696000001393259,
+  "torch_ms": 0.11152000515721738,
   "torch_sum": 452372.58228823217,
   "torch_shape": [
    1,
@@ -253,8 +214,8 @@
    256,
    256
   ],
-  "lecnn_wall_ms": 10.459,
-  "lecnn_gpu_ms": 2.233,
+  "lecnn_wall_ms": 10.0,
+  "lecnn_gpu_ms": 2.021,
   "lecnn_sum": 452372.67,
   "sum_rel_err": 1.938927584287052e-07,
   "match": true
@@ -271,7 +232,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.20718000014312565,
+  "torch_ms": 0.19358000135980546,
   "torch_sum": 353451.9967906757,
   "torch_shape": [
    1,
@@ -279,8 +240,8 @@
    256,
    256
   ],
-  "lecnn_wall_ms": 9.934,
-  "lecnn_gpu_ms": 1.744,
+  "lecnn_wall_ms": 8.853,
+  "lecnn_gpu_ms": 1.479,
   "lecnn_sum": 353452.03,
   "sum_rel_err": 9.395709926738774e-08,
   "match": true
@@ -296,20 +257,7 @@
   ],
   "export": "ok",
   "convert": "ok",
-  "status": "ok",
-  "torch_ms": 0.14344000373966992,
-  "torch_sum": -63072.8487970056,
-  "torch_shape": [
-   1,
-   64,
-   256,
-   256
-  ],
-  "lecnn_wall_ms": 9.688,
-  "lecnn_gpu_ms": 1.513,
-  "lecnn_sum": -63072.782,
-  "sum_rel_err": 1.0590453241927322e-06,
-  "match": true
+  "status": "run failed: RuntimeError: lecnn_run failed rc=3221225477: [lecnn-vk] subgroup query: size=64 stages=0x3fff ops=0x6ff\n[lecnn-vk] subgroupSize=64\n[lecnn-vk] ext: subgroup_size_control=1 coop_maint1=1 int_dot_product=1\n[lecnn-vk] AMD Radeon RX 7600: shaderFloat16=1 shaderInt8=1 cooperative_matrix=1 coop_matrix2=0\n[lecnn-vk] subgroup_size_control: min=32 max=64 stages=0xf0\n"
  },
  {
   "name": "hardswish",
@@ -322,20 +270,7 @@
   ],
   "export": "ok",
   "convert": "ok",
-  "status": "ok",
-  "torch_ms": 0.14539999538101256,
-  "torch_sum": 184908.05264690053,
-  "torch_shape": [
-   1,
-   64,
-   256,
-   256
-  ],
-  "lecnn_wall_ms": 9.464,
-  "lecnn_gpu_ms": 1.586,
-  "lecnn_sum": 184908.09,
-  "sum_rel_err": 2.0200904684588067e-07,
-  "match": true
+  "status": "run failed: RuntimeError: lecnn_run failed rc=3221225477: [lecnn-vk] subgroup query: size=64 stages=0x3fff ops=0x6ff\n[lecnn-vk] subgroupSize=64\n[lecnn-vk] ext: subgroup_size_control=1 coop_maint1=1 int_dot_product=1\n[lecnn-vk] AMD Radeon RX 7600: shaderFloat16=1 shaderInt8=1 cooperative_matrix=1 coop_matrix2=0\n[lecnn-vk] subgroup_size_control: min=32 max=64 stages=0xf0\n"
  },
  {
   "name": "add",
@@ -349,7 +284,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.10720000136643648,
+  "torch_ms": 0.11059999815188348,
   "torch_sum": -164483.9374111658,
   "torch_shape": [
    1,
@@ -357,8 +292,8 @@
    256,
    256
   ],
-  "lecnn_wall_ms": 9.624,
-  "lecnn_gpu_ms": 1.303,
+  "lecnn_wall_ms": 9.251,
+  "lecnn_gpu_ms": 1.287,
   "lecnn_sum": -164483.81,
   "sum_rel_err": 7.746115991864593e-07,
   "match": true
@@ -375,7 +310,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.10030000121332705,
+  "torch_ms": 0.12635999592021108,
   "torch_sum": 1356174.200397336,
   "torch_shape": [
    1,
@@ -383,8 +318,8 @@
    256,
    256
   ],
-  "lecnn_wall_ms": 9.021,
-  "lecnn_gpu_ms": 1.5,
+  "lecnn_wall_ms": 9.072,
+  "lecnn_gpu_ms": 1.287,
   "lecnn_sum": 1356174.2,
   "sum_rel_err": 2.9298298895369065e-10,
   "match": true
@@ -401,7 +336,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.07468000403605402,
+  "torch_ms": 0.060099997790530324,
   "torch_sum": 109727.56246127514,
   "torch_shape": [
    1,
@@ -409,8 +344,8 @@
    64,
    64
   ],
-  "lecnn_wall_ms": 1.987,
-  "lecnn_gpu_ms": 0.327,
+  "lecnn_wall_ms": 1.929,
+  "lecnn_gpu_ms": 0.324,
   "lecnn_sum": 109727.57,
   "sum_rel_err": 6.870402199957073e-08,
   "match": true
@@ -427,7 +362,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.038599997060373425,
+  "torch_ms": 0.04245999734848738,
   "torch_sum": -5139.746588661801,
   "torch_shape": [
    1,
@@ -435,8 +370,8 @@
    64,
    64
   ],
-  "lecnn_wall_ms": 1.936,
-  "lecnn_gpu_ms": 0.328,
+  "lecnn_wall_ms": 1.846,
+  "lecnn_gpu_ms": 0.326,
   "lecnn_sum": -5139.7428,
   "sum_rel_err": 7.371300774710068e-07,
   "match": true
@@ -453,7 +388,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.04881999921053648,
+  "torch_ms": 0.042260001646354795,
   "torch_sum": -1.2548210229724646,
   "torch_shape": [
    1,
@@ -461,7 +396,7 @@
    1,
    1
   ],
-  "lecnn_wall_ms": 1.464,
+  "lecnn_wall_ms": 1.263,
   "lecnn_gpu_ms": 0.324,
   "lecnn_sum": -1.2548202,
   "sum_rel_err": 6.558484832129906e-07,
@@ -479,7 +414,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.09743999689817429,
+  "torch_ms": 0.1068799989297986,
   "torch_sum": 16384.000432072673,
   "torch_shape": [
    1,
@@ -487,8 +422,8 @@
    128,
    128
   ],
-  "lecnn_wall_ms": 2.791,
-  "lecnn_gpu_ms": 0.352,
+  "lecnn_wall_ms": 2.737,
+  "lecnn_gpu_ms": 0.349,
   "lecnn_sum": 16384.001,
   "sum_rel_err": 3.4663532240821355e-08,
   "match": true
@@ -505,7 +440,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.10128000285476446,
+  "torch_ms": 0.1055200002156198,
   "torch_sum": -82235.95301918127,
   "torch_shape": [
    1,
@@ -513,8 +448,8 @@
    256,
    256
   ],
-  "lecnn_wall_ms": 6.215,
-  "lecnn_gpu_ms": 0.363,
+  "lecnn_wall_ms": 5.898,
+  "lecnn_gpu_ms": 0.353,
   "lecnn_sum": -82235.889,
   "sum_rel_err": 7.784816606420133e-07,
   "match": true
@@ -531,7 +466,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.15499999863095582,
+  "torch_ms": 0.12817999813705683,
   "torch_sum": -82235.95604218403,
   "torch_shape": [
    1,
@@ -539,8 +474,8 @@
    256,
    256
   ],
-  "lecnn_wall_ms": 6.602,
-  "lecnn_gpu_ms": 0.37,
+  "lecnn_wall_ms": 6.358,
+  "lecnn_gpu_ms": 0.361,
   "lecnn_sum": -82235.888,
   "sum_rel_err": 8.274018725773058e-07,
   "match": true
@@ -557,7 +492,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.0043199979700148106,
+  "torch_ms": 0.004140002420172095,
   "torch_sum": -10280.88628431363,
   "torch_shape": [
    1,
@@ -565,8 +500,8 @@
    128,
    32
   ],
-  "lecnn_wall_ms": 1.886,
-  "lecnn_gpu_ms": 0.18,
+  "lecnn_wall_ms": 1.445,
+  "lecnn_gpu_ms": 0.173,
   "lecnn_sum": -10280.878,
   "sum_rel_err": 8.057976132214924e-07,
   "match": true
@@ -583,7 +518,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.09919999865815043,
+  "torch_ms": 0.09127999655902386,
   "torch_sum": -41120.61964690685,
   "torch_shape": [
    1,
@@ -591,8 +526,8 @@
    256,
    256
   ],
-  "lecnn_wall_ms": 5.549,
-  "lecnn_gpu_ms": 0.866,
+  "lecnn_wall_ms": 4.54,
+  "lecnn_gpu_ms": 0.657,
   "lecnn_sum": -41120.588,
   "sum_rel_err": 7.696116235866754e-07,
   "match": true
@@ -609,7 +544,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.06263999966904521,
+  "torch_ms": 0.054859998635947704,
   "torch_sum": -20561.77256862726,
   "torch_shape": [
    1,
@@ -617,8 +552,8 @@
    128,
    128
   ],
-  "lecnn_wall_ms": 2.807,
-  "lecnn_gpu_ms": 0.196,
+  "lecnn_wall_ms": 2.22,
+  "lecnn_gpu_ms": 0.172,
   "lecnn_sum": -20561.757,
   "sum_rel_err": 7.571636738630974e-07,
   "match": true
@@ -635,13 +570,13 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.14640000299550593,
+  "torch_ms": 0.10096000041812658,
   "torch_sum": -11827.4541015625,
   "torch_shape": [
    1,
    1000
   ],
-  "lecnn_wall_ms": 0.535,
+  "lecnn_wall_ms": 0.502,
   "lecnn_gpu_ms": 0.042,
   "lecnn_sum": -11827.443,
   "sum_rel_err": 9.386265552475818e-07,
@@ -659,7 +594,7 @@
   "export": "ok",
   "convert": "ok",
   "status": "ok",
-  "torch_ms": 0.07224000291898847,
+  "torch_ms": 0.06263999966904521,
   "torch_sum": -20558.885422759224,
   "torch_shape": [
    1,
@@ -667,8 +602,8 @@
    128,
    128
   ],
-  "lecnn_wall_ms": 2.777,
-  "lecnn_gpu_ms": 0.328,
+  "lecnn_wall_ms": 2.74,
+  "lecnn_gpu_ms": 0.325,
   "lecnn_sum": -20558.869,
   "sum_rel_err": 7.988156404029233e-07,
   "match": true
