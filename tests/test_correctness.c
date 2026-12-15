@@ -1235,6 +1235,42 @@ int main(void) {
             if (iv) lecnn_graph_destroy(iv);
         }
     }
+    /* 27c. Regression: FP32 conv at partial-tile shapes (16ch@40x40, 64->128@28x28).
+       The shared-memory tiled kernel corrupted oc-groups>=1 in edge workgroups
+       on AMDVLK; these shapes now take the direct kernel and must match CPU. */
+    {
+        static const int64_t rshapes[2][4] = { {16, 16, 40, 40}, {64, 128, 28, 28} };
+        for (int rs = 0; rs < 2; rs++) {
+            lecnn_graph *rc2 = NULL, *rv2 = NULL;
+            for (int pass = 0; pass < 2; pass++) {
+                lecnn_graph* g = lecnn_graph_create();
+                uint32_t in = lecnn_graph_add_slot(g);
+                int64_t ish[4] = {1, rshapes[rs][0], rshapes[rs][2], rshapes[rs][3]};
+                lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+                uint32_t sd = 501 + rs; lecnn_tensor_fill_random(&g->slots[in], 0.3f, &sd);
+                g->input_slot = in;
+                uint32_t seed = 503 + rs, cur;
+                lecnn_graph_add_conv(g, in, (uint32_t)rshapes[rs][0], (uint32_t)rshapes[rs][1], 3, 1, 1, &seed, &cur);
+                g->output_slot = cur;
+                lecnn_context* ctx = NULL;
+                lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+                lecnn_status st = lecnn_context_create(&ctx, be);
+                if (pass == 1 && st != LECNN_OK) { printf("SKIP: regression Vulkan unavailable\n"); lecnn_graph_destroy(g); break; }
+                st = lecnn_graph_execute(ctx, g);
+                CHECK(st == LECNN_OK, pass == 0 ? "regression conv CPU runs" : "regression conv Vulkan runs");
+                lecnn_context_destroy(ctx);
+                if (pass == 0) rc2 = g; else rv2 = g;
+            }
+            if (rc2 && rv2) {
+                double d = maxdiff(&rc2->slots[rc2->output_slot], &rv2->slots[rv2->output_slot]);
+                printf("  regression %lldx%lldx%lldx%lldx%lld CPU-vs-Vulkan max diff = %g\n",
+                       (long long)rshapes[rs][0], (long long)rshapes[rs][1], (long long)rshapes[rs][2], (long long)rshapes[rs][3], (long long)3, d);
+                CHECK(d < 1e-4, "Vulkan conv matches CPU at partial-tile shape (<1e-4)");
+            }
+            if (rc2) lecnn_graph_destroy(rc2);
+            if (rv2) lecnn_graph_destroy(rv2);
+        }
+    }
     /* 28. GlobalAvgPool + format-v5 save/load round-trip of a zoo graph */
     {
         lecnn_graph *pc = NULL, *pv = NULL;

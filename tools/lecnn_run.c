@@ -20,7 +20,11 @@ int main(int argc, char** argv) {
     const char* path = argv[1];
     int64_t N = atoll(argv[2]), C = atoll(argv[3]), H = atoll(argv[4]), W = atoll(argv[5]);
     int iters = atoi(argv[6]);
-    int cpu = argc > 7 && !strcmp(argv[7], "--cpu");
+    int cpu = 0; const char* dump = NULL;
+    for (int a = 7; a < argc; a++) {
+        if (!strcmp(argv[a], "--cpu")) cpu = 1;
+        else if (!strncmp(argv[a], "--dump=", 7)) dump = argv[a] + 7;
+    }
 
     lecnn_graph* g = NULL;
     if (lecnn_model_load(&g, path) != LECNN_OK) { printf("load failed: %s\n", path); return 1; }
@@ -55,6 +59,10 @@ int main(int argc, char** argv) {
         }
     }
     lecnn_tensor* o = &g->slots[g->output_slot];
+    if (dump) {
+        FILE* f = fopen(dump, "wb");
+        if (f) { fwrite(o->data, sizeof(float), (size_t)on, f); fclose(f); }
+    }
     printf("lecnn_run %s mode=%s in=%lldx%lldx%lldx%lld iters=%d wall=%.3f ms gpu=%.3f ms "
            "out_dims=%d shape=%lldx%lldx%lldx%lld mean=%.8g min=%.6g max=%.6g sum=%.8g\n",
            path, cpu ? "cpu" : "vulkan",

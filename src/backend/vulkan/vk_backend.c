@@ -713,12 +713,11 @@ lecnn_status vk_dispatch_conv(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer*
             return dispatch(c, c->pipe_sgemm, w, in, bias, out, NULL, &sp, sizeof(sp),
                             (cout / 64), (hout * wout / 64), 1);
     }
-    /* Tiled shared-memory kernel for the common dense stride-1 case. */
-    if (grp == 1 && sh == 1 && sw == 1 && kh <= 5 && kw <= 5 && cout % 4 == 0 && c->pipe_conv_tiled) {
-        p.ocb = 4;
-        return dispatch(c, c->pipe_conv_tiled, in, w, bias, out, NULL, &p, sizeof(p),
-                        (wout + 15) / 16, (hout + 7) / 8, n * (cout / 4));
-    }
+    /* NOTE: the shared-memory tiled kernel (pipe_conv_tiled) is DISABLED:
+       on AMDVLK it deterministically corrupts outputs for oc-groups >= 1 in
+       partial edge workgroups (wout%16!=0) — verified vs CPU on ResNet-18
+       shapes. The direct OCB kernel below is correct; re-enable only with a
+       fixed shader + odd-size regression tests. */
     /* Output-channel blocking x4 reuses each input load for 4 output channels.
        Only valid for dense conv (single group, one thread never crosses groups). */
     uint32_t ocb = (grp == 1 && cout % 4 == 0) ? 4 : 1;
