@@ -899,13 +899,40 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
         ctx->last_gpu_ms = vk_last_gpu_ms(vk);
         if (prof) fprintf(stderr, "[prof] batch_end(submit+wait) %.3f ms gpu=%.3f\n", now_ms() - tp, ctx->last_gpu_ms);
         tp = now_ms();
-        if (save_acts) { /* bring every intermediate activation back to host for backward */
+        if (save_acts) { /* bring every intermediate activation back to host for backward (one bulk download) */
+            uint32_t ndl = 0; size_t tot = 0;
             for (uint32_t si = 0; si < graph->slot_count; si++) {
                 lecnn_tensor* sl = &graph->slots[si];
                 if (sl->flags & LECNN_TENSOR_WEIGHT) continue;
                 if (!sl->device_buffer || sl->dims == 0) continue;
-                if (!sl->data) sl->data = (float*)calloc(1, sl->size_bytes ? sl->size_bytes : 4);
-                if (!sl->data || vk_download(vk, (vk_buffer*)sl->device_buffer, sl->data, sl->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
+                ndl++; tot += sl->size_bytes ? sl->size_bytes : 4;
+            }
+            if (ndl) {
+                const vk_buffer** srcs = (const vk_buffer**)malloc(ndl * sizeof(void*));
+                size_t* sizes = (size_t*)malloc(ndl * sizeof(size_t));
+                uint32_t* slot_idx = (uint32_t*)malloc(ndl * sizeof(uint32_t));
+                float* host = (float*)malloc(tot ? tot : 4);
+                if (!srcs || !sizes || !slot_idx || !host) { free(srcs); free(sizes); free(slot_idx); free(host); return LECNN_ERR_OUT_OF_MEMORY; }
+                uint32_t k = 0;
+                for (uint32_t si = 0; si < graph->slot_count; si++) {
+                    lecnn_tensor* sl = &graph->slots[si];
+                    if (sl->flags & LECNN_TENSOR_WEIGHT) continue;
+                    if (!sl->device_buffer || sl->dims == 0) continue;
+                    srcs[k] = (vk_buffer*)sl->device_buffer;
+                    sizes[k] = sl->size_bytes ? sl->size_bytes : 4;
+                    slot_idx[k] = si; k++;
+                }
+                lecnn_status dst = vk_download_many(vk, srcs, sizes, ndl, host);
+                if (dst != LECNN_OK) { free(srcs); free(sizes); free(slot_idx); free(host); return LECNN_ERR_BACKEND; }
+                size_t offb = 0;
+                for (uint32_t j = 0; j < ndl; j++) {
+                    lecnn_tensor* sl = &graph->slots[slot_idx[j]];
+                    if (!sl->data) sl->data = (float*)calloc(1, sizes[j]);
+                    if (!sl->data) { free(srcs); free(sizes); free(slot_idx); free(host); return LECNN_ERR_OUT_OF_MEMORY; }
+                    memcpy(sl->data, (char*)host + offb, sizes[j]);
+                    offb += sizes[j];
+                }
+                free(srcs); free(sizes); free(slot_idx); free(host);
             }
         }
         lecnn_tensor* out = &graph->slots[graph->output_slot];

@@ -1,0 +1,14 @@
+#version 450
+/* gbias[oc] = sum over HW of gout[oc, :] (FP32 variant). One thread per channel. */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer Gout { float go_data[]; };
+layout(set = 0, binding = 3) buffer GB { float gb_data[]; };
+layout(push_constant) uniform Push { uint cout; uint hw; } p;
+void main() {
+    uint oc = gl_GlobalInvocationID.x;
+    if (oc >= p.cout) return;
+    float acc = 0.0;
+    uint base = oc * p.hw;
+    for (uint i = 0; i < p.hw; i++) acc += go_data[base + i];
+    gb_data[oc] = acc;
+}

@@ -54,6 +54,9 @@
 #include "gradx_gemm_f16_w32_comp_spv.h"
 #include "col2im_comp_spv.h"
 #include "reduce_bias_grad_comp_spv.h"
+#include "gradw_sgemm_comp_spv.h"
+#include "gradx_sgemm_comp_spv.h"
+#include "reduce_bias_grad_f32_comp_spv.h"
 
 typedef struct blk_free { size_t offset, size; struct blk_free* next; } blk_free_t;
 struct vk_block {
@@ -73,7 +76,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_dil, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_conv_int8w, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradw_w32, pipe_gradx, pipe_gradx_w32, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias, pipe_act, pipe_pool, pipe_softmax, pipe_caffine, pipe_resize, pipe_transpose, pipe_linear, pipe_sub, pipe_div, pipe_bbcast, pipe_slice_ch, pipe_chshuffle, pipe_ew4, pipe_gap, pipe_ln;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_dil, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_conv_int8w, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradw_w32, pipe_gradw_s, pipe_gradx, pipe_gradx_w32, pipe_gradx_s, pipe_col2im, pipe_gbias, pipe_gbias32, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias, pipe_act, pipe_pool, pipe_softmax, pipe_caffine, pipe_resize, pipe_transpose, pipe_linear, pipe_sub, pipe_div, pipe_bbcast, pipe_slice_ch, pipe_chshuffle, pipe_ew4, pipe_gap, pipe_ln;
     int has_coop_matrix;
     int has_subgroup_size_control;
     int force_wave32_ok; /* driver allows requiredSubgroupSize=32 for compute */
@@ -674,6 +677,48 @@ lecnn_status vk_download(vk_ctx* c, const vk_buffer* src, void* host, size_t byt
     }
     return st;
 }
+lecnn_status vk_download_many(vk_ctx* c, const vk_buffer** srcs, const size_t* sizes, uint32_t n, void* host) {
+    if (c->batching) {
+        lecnn_status bst = vk_batch_end(c);
+        if (bst != LECNN_OK) return bst;
+    } else if (c->pending_count) {
+        lecnn_status bst = pending_wait_all(c, 1);
+        if (bst != LECNN_OK) return bst;
+    }
+    size_t total = 0;
+    for (uint32_t i = 0; i < n; i++) total += sizes[i];
+    if (!total) return LECNN_OK;
+    if (c->dl_cap_bytes < total) {
+        if (c->dl_buf) { vkUnmapMemory(c->device, c->dl_mem); vkDestroyBuffer(c->device, c->dl_buf, NULL); vkFreeMemory(c->device, c->dl_mem, NULL); c->dl_buf = VK_NULL_HANDLE; }
+        VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        bi.size = total; bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(c->device, &bi, NULL, &c->dl_buf) != VK_SUCCESS) return LECNN_ERR_BACKEND;
+        VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c->device, c->dl_buf, &mr);
+        VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = find_memory(c->physical, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &ai, NULL, &c->dl_mem) != VK_SUCCESS) { vkDestroyBuffer(c->device, c->dl_buf, NULL); c->dl_buf = VK_NULL_HANDLE; return LECNN_ERR_BACKEND; }
+        vkBindBufferMemory(c->device, c->dl_buf, c->dl_mem, 0);
+        if (vkMapMemory(c->device, c->dl_mem, 0, VK_WHOLE_SIZE, 0, &c->dl_ptr) != VK_SUCCESS) return LECNN_ERR_BACKEND;
+        c->dl_cap_bytes = total;
+    }
+    VkCommandBuffer cmd = begin_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
+    size_t off = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!sizes[i]) continue;
+        VkBufferCopy region = { srcs[i]->offset, off, sizes[i] };
+        vkCmdCopyBuffer(cmd, srcs[i]->buffer, c->dl_buf, 1, &region);
+        off += sizes[i];
+    }
+    lecnn_status st = submit_wait(c, cmd);
+    if (st == LECNN_OK) {
+        VkMappedMemoryRange range = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, c->dl_mem, 0, total };
+        vkInvalidateMappedMemoryRanges(c->device, 1, &range);
+        memcpy(host, c->dl_ptr, total);
+    }
+    return st;
+}
 static lecnn_status dispatch(vk_ctx* c, VkPipeline pipe, vk_buffer* b0, vk_buffer* b1, vk_buffer* b2, vk_buffer* b3, vk_buffer* b4,
                              const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
     extern VkDescriptorSetLayout g_set_layout;
@@ -892,6 +937,28 @@ lecnn_status vk_dispatch_gradx_gemm_f16(vk_ctx* c, vk_buffer* w, vk_buffer* gout
         return dispatch(c, c->pipe_gradx_w32, w, gout, NULL, gimg, NULL, &p, sizeof(p), (ktot / 64), (hwout / 64), 1);
     if (!c->pipe_gradx || c->subgroup_size != 64) return LECNN_ERR_UNSUPPORTED;
     return dispatch(c, c->pipe_gradx, w, gout, NULL, gimg, NULL, &p, sizeof(p), (ktot / 64), (hwout / 64), 1);
+}
+lecnn_status vk_dispatch_gradw_sgemm(vk_ctx* c, vk_buffer* gout, vk_buffer* x, vk_buffer* gw,
+                                     uint32_t cin, uint32_t hin, uint32_t win, uint32_t hout, uint32_t wout,
+                                     uint32_t cout, uint32_t kh, uint32_t kw, int32_t ph, int32_t pw) {
+    if (!c->pipe_gradw_s) return LECNN_ERR_UNSUPPORTED;
+    uint32_t ktot = cin * kh * kw;
+    conv_gemm_push_t p = { cout, hout * wout, ktot, cin, hin, win, hout, wout, kh, kw, ph, pw };
+    return dispatch(c, c->pipe_gradw_s, gout, x, NULL, gw, NULL, &p, sizeof(p),
+                    (cout + 63) / 64, (ktot + 63) / 64, 1);
+}
+lecnn_status vk_dispatch_gradx_sgemm(vk_ctx* c, vk_buffer* w, vk_buffer* gout, vk_buffer* gimg,
+                                     uint32_t cout, uint32_t ktot, uint32_t hwout) {
+    if (!c->pipe_gradx_s) return LECNN_ERR_UNSUPPORTED;
+    gemm_push_t p = { ktot, hwout, cout };
+    uint32_t gx = (ktot + 63) / 64, gy = (hwout + 63) / 64;
+    return dispatch(c, c->pipe_gradx_s, w, gout, NULL, gimg, NULL, &p, sizeof(p), gx, gy, 1);
+}
+typedef struct { uint32_t count; uint32_t hw; } bias_push_t_early;
+lecnn_status vk_dispatch_reduce_bias_grad_f32(vk_ctx* c, vk_buffer* gout, vk_buffer* gb, uint32_t cout, uint32_t hw) {
+    if (!c->pipe_gbias32) return LECNN_ERR_UNSUPPORTED;
+    bias_push_t_early p = { cout, hw };
+    return dispatch(c, c->pipe_gbias32, gout, NULL, NULL, gb, NULL, &p, sizeof(p), (cout + 63) / 64, 1, 1);
 }
 typedef struct { uint32_t cin, hin, win, hout, wout, kh, kw; int32_t ph, pw; uint32_t count; } col2im_push_t;
 lecnn_status vk_dispatch_col2im(vk_ctx* c, vk_buffer* gimg, vk_buffer* gx,
@@ -1366,6 +1433,9 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
         }
         c->pipe_col2im = make_pipeline(c, col2im_comp_spv, sizeof(col2im_comp_spv) / 4);
         c->pipe_gbias = make_pipeline(c, reduce_bias_grad_comp_spv, sizeof(reduce_bias_grad_comp_spv) / 4);
+    c->pipe_gradw_s = make_pipeline(c, gradw_sgemm_comp_spv, sizeof(gradw_sgemm_comp_spv) / 4);
+    c->pipe_gradx_s = make_pipeline(c, gradx_sgemm_comp_spv, sizeof(gradx_sgemm_comp_spv) / 4);
+    c->pipe_gbias32 = make_pipeline(c, reduce_bias_grad_f32_comp_spv, sizeof(reduce_bias_grad_f32_comp_spv) / 4);
     }
     if (has_fp16) {
         c->pipe_convert32 = make_pipeline(c, convert_f32_to_f16_comp_spv, sizeof(convert_f32_to_f16_comp_spv) / 4);
@@ -1443,6 +1513,9 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_gradx) vkDestroyPipeline(c->device, c->pipe_gradx, NULL);
     if (c->pipe_col2im) vkDestroyPipeline(c->device, c->pipe_col2im, NULL);
     if (c->pipe_gbias) vkDestroyPipeline(c->device, c->pipe_gbias, NULL);
+    if (c->pipe_gradw_s) vkDestroyPipeline(c->device, c->pipe_gradw_s, NULL);
+    if (c->pipe_gradx_s) vkDestroyPipeline(c->device, c->pipe_gradx_s, NULL);
+    if (c->pipe_gbias32) vkDestroyPipeline(c->device, c->pipe_gbias32, NULL);
     if (c->pipe_convert32) vkDestroyPipeline(c->device, c->pipe_convert32, NULL);
     if (c->pipe_convert16) vkDestroyPipeline(c->device, c->pipe_convert16, NULL);
     if (c->pipe_dequant) vkDestroyPipeline(c->device, c->pipe_dequant, NULL);

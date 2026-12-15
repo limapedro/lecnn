@@ -27,6 +27,8 @@ lecnn_status vk_copy_device(vk_ctx* ctx, vk_buffer* dst, const vk_buffer* src, s
 lecnn_status vk_copy_region(vk_ctx* ctx, vk_buffer* dst, size_t dst_off, const vk_buffer* src, size_t src_off, size_t bytes);
 lecnn_status vk_upload(vk_ctx* ctx, vk_buffer* dst, const void* host, size_t bytes);
 lecnn_status vk_download(vk_ctx* ctx, const vk_buffer* src, void* host, size_t bytes);
+/* Download several buffers with ONE submission (offsets/sizes arrays, host = concatenated). */
+lecnn_status vk_download_many(vk_ctx* ctx, const vk_buffer** srcs, const size_t* sizes, uint32_t n, void* host);
 lecnn_status vk_dispatch_conv(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias,
                               vk_buffer* out, uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
                               uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
@@ -104,6 +106,12 @@ lecnn_status vk_dispatch_gradw_gemm_f16(vk_ctx* ctx, vk_buffer* gout, vk_buffer*
                                         uint32_t cout, uint32_t kh, uint32_t kw, int32_t ph, int32_t pw);
 lecnn_status vk_dispatch_gradx_gemm_f16(vk_ctx* ctx, vk_buffer* w, vk_buffer* gout, vk_buffer* gimg,
                                         uint32_t cout, uint32_t ktot, uint32_t hwout);
+lecnn_status vk_dispatch_gradw_sgemm(vk_ctx* ctx, vk_buffer* gout, vk_buffer* x, vk_buffer* gw,
+                                     uint32_t cin, uint32_t hin, uint32_t win, uint32_t hout, uint32_t wout,
+                                     uint32_t cout, uint32_t kh, uint32_t kw, int32_t ph, int32_t pw);
+lecnn_status vk_dispatch_gradx_sgemm(vk_ctx* ctx, vk_buffer* w, vk_buffer* gout, vk_buffer* gimg,
+                                     uint32_t cout, uint32_t ktot, uint32_t hwout);
+lecnn_status vk_dispatch_reduce_bias_grad_f32(vk_ctx* ctx, vk_buffer* gout, vk_buffer* gb, uint32_t cout, uint32_t hw);
 lecnn_status vk_dispatch_col2im(vk_ctx* ctx, vk_buffer* gimg, vk_buffer* gx,
                                 uint32_t cin, uint32_t hin, uint32_t win, uint32_t hout, uint32_t wout,
                                 uint32_t kh, uint32_t kw, int32_t ph, int32_t pw);

@@ -175,61 +175,80 @@ static int trainer_gpu_backward_conv(lecnn_trainer* tr, lecnn_context* ctx, lecn
     lecnn_tensor* in_t = &g->slots[nd->inputs[0]];
     lecnn_tensor* w_t = &g->slots[nd->weight];
     lecnn_tensor* out_t = &g->slots[nd->output];
-    if (in_t->dtype != LECNN_F16 || w_t->dtype != LECNN_F16) return 0;
+    int is16 = (in_t->dtype == LECNN_F16 && w_t->dtype == LECNN_F16);
+    int is32 = (in_t->dtype == LECNN_F32 && w_t->dtype == LECNN_F32);
+    if (!is16 && !is32) return 0;
     if (nd->stride_h != 1 || nd->stride_w != 1 || (nd->groups > 1) || in_t->shape[0] != 1) return 0;
+    if (nd->kernel_h > 1 || nd->kernel_w > 1) return 0; /* dilation not in backward kernels */
     if (!in_t->device_buffer || !w_t->device_buffer) return 0;
     uint32_t cin = (uint32_t)in_t->shape[1], hin = (uint32_t)in_t->shape[2], win = (uint32_t)in_t->shape[3];
     uint32_t cout = (uint32_t)w_t->shape[0], kh = (uint32_t)w_t->shape[2], kw = (uint32_t)w_t->shape[3];
     uint32_t hout = (uint32_t)out_t->shape[2], wout = (uint32_t)out_t->shape[3];
     uint32_t ktot = cin * kh * kw, hwout = hout * wout;
-    if ((cout % 64) || (ktot % 64) || (hwout % 64)) return 0;
-    /* masked gout (fused relu), packed FP16 upload */
+    if (is16) { if ((cout % 64) || (ktot % 64) || (hwout % 64)) return 0; }
+    /* FP32 SGEMM backward tiles are bounds-guarded: any cout/ktot/HW eligible */
+    /* masked gout (fused relu); FP16-packed or FP32 upload */
     int64_t gon = lecnn_tensor_numel(out_t);
-    uint16_t* pack = (uint16_t*)malloc((size_t)gon * 2);
+    void* pack = malloc((size_t)gon * (is16 ? 2 : 4));
     if (!pack) return -1;
     for (int64_t i = 0; i < gon; i++) {
         float v = go[i];
         if (nd->relu && out_act[i] <= 0.0f) v = 0.0f;
-        pack[i] = lecnn_float_to_half(v);
+        if (is16) ((uint16_t*)pack)[i] = lecnn_float_to_half(v);
+        else ((float*)pack)[i] = v;
     }
-    vk_buffer* goutb = vk_buffer_acquire(vk, (size_t)gon * 2);
+    vk_buffer* goutb = vk_buffer_acquire(vk, (size_t)gon * (is16 ? 2 : 4));
     vk_buffer* gwbuf = vk_buffer_acquire(vk, (size_t)cout * ktot * 4);
     vk_buffer* gimg = vk_buffer_acquire(vk, (size_t)ktot * hwout * 4);
     vk_buffer* gxbuf = vk_buffer_acquire(vk, (size_t)cin * hin * win * 4);
     vk_buffer* gbbuf = (nd->bias != UINT32_MAX) ? vk_buffer_acquire(vk, (size_t)cout * 4) : NULL;
     int ok = goutb && gwbuf && gimg && gxbuf && (!nd->bias || nd->bias == UINT32_MAX || gbbuf);
     lecnn_status st = LECNN_ERR_BACKEND;
-    if (ok && vk_upload(vk, goutb, pack, (size_t)gon * 2) == LECNN_OK)
-        st = vk_dispatch_gradw_gemm_f16(vk, goutb, (vk_buffer*)in_t->device_buffer, gwbuf,
+    /* One GPU batch for all backward kernels, then one bulk download. */
+    int want_gw = ok && tr->pgrads[nd->weight] != NULL;
+    int want_gb = ok && nd->bias != UINT32_MAX && tr->pgrads[nd->bias] != NULL;
+    if (ok && vk_batch_begin(vk) != LECNN_OK) ok = 0;
+    if (ok && vk_upload(vk, goutb, pack, (size_t)gon * (is16 ? 2 : 4)) == LECNN_OK)
+        st = is16 ? vk_dispatch_gradw_gemm_f16(vk, goutb, (vk_buffer*)in_t->device_buffer, gwbuf,
+                                        cin, hin, win, hout, wout, cout, kh, kw, nd->pad_h, nd->pad_w)
+                  : vk_dispatch_gradw_sgemm(vk, goutb, (vk_buffer*)in_t->device_buffer, gwbuf,
                                         cin, hin, win, hout, wout, cout, kh, kw, nd->pad_h, nd->pad_w);
-    if (ok && st == LECNN_OK && tr->pgrads[nd->weight]) {
-        float* host = (float*)malloc((size_t)cout * ktot * 4);
-        if (host && vk_download(vk, gwbuf, host, (size_t)cout * ktot * 4) == LECNN_OK) {
-            int64_t wn = (int64_t)cout * ktot;
-            for (int64_t i = 0; i < wn; i++) tr->pgrads[nd->weight][i] += host[i];
-        } else ok = 0;
-        free(host);
+    if (ok && st == LECNN_OK && want_gb) {
+        lecnn_status gst = is16 ? vk_dispatch_reduce_bias_grad(vk, goutb, gbbuf, cout, hwout)
+                                : vk_dispatch_reduce_bias_grad_f32(vk, goutb, gbbuf, cout, hwout);
+        if (gst != LECNN_OK) { ok = 0; st = gst; }
     }
-    if (ok && nd->bias != UINT32_MAX && tr->pgrads[nd->bias]) {
-        if (vk_dispatch_reduce_bias_grad(vk, goutb, gbbuf, cout, hwout) != LECNN_OK) ok = 0;
-        else {
-            float* host = (float*)malloc((size_t)cout * 4);
-            if (host && vk_download(vk, gbbuf, host, (size_t)cout * 4) == LECNN_OK) {
-                for (uint32_t i = 0; i < cout; i++) tr->pgrads[nd->bias][i] += host[i];
-            } else ok = 0;
-            free(host);
-        }
-    }
-    if (ok) {
-        st = vk_dispatch_gradx_gemm_f16(vk, (vk_buffer*)w_t->device_buffer, goutb, gimg, cout, ktot, hwout);
+    if (ok && st == LECNN_OK) {
+        st = is16 ? vk_dispatch_gradx_gemm_f16(vk, (vk_buffer*)w_t->device_buffer, goutb, gimg, cout, ktot, hwout)
+                  : vk_dispatch_gradx_sgemm(vk, (vk_buffer*)w_t->device_buffer, goutb, gimg, cout, ktot, hwout);
         if (st == LECNN_OK) st = vk_dispatch_col2im(vk, gimg, gxbuf, cin, hin, win, hout, wout, kh, kw, nd->pad_h, nd->pad_w);
-        if (st == LECNN_OK) {
-            float* host = (float*)malloc((size_t)cin * hin * win * 4);
-            if (host && vk_download(vk, gxbuf, host, (size_t)cin * hin * win * 4) == LECNN_OK) {
-                ok = grad_add(tr, nd->inputs[0], host, (int64_t)cin * hin * win);
-            } else ok = 0;
-            free(host);
-        } else ok = 0;
+        if (st != LECNN_OK) ok = 0;
+    }
+    if (vk_batch_end(vk) != LECNN_OK) ok = 0;
+    if (ok) {
+        const vk_buffer* srcs[3]; size_t sizes[3]; uint32_t ndl = 0;
+        size_t gw_bytes = (size_t)cout * ktot * 4, gb_bytes = (size_t)cout * 4, gx_bytes = (size_t)cin * hin * win * 4;
+        if (want_gw) { srcs[ndl] = gwbuf; sizes[ndl++] = gw_bytes; }
+        if (want_gb) { srcs[ndl] = gbbuf; sizes[ndl++] = gb_bytes; }
+        srcs[ndl] = gxbuf; sizes[ndl++] = gx_bytes;
+        size_t tot = gw_bytes + gb_bytes + gx_bytes;
+        float* host = (float*)malloc(tot);
+        if (!host || vk_download_many(vk, srcs, sizes, ndl, host) != LECNN_OK) {
+            ok = 0;
+        } else {
+            size_t off = 0;
+            if (want_gw) {
+                int64_t wn = (int64_t)cout * ktot;
+                for (int64_t i = 0; i < wn; i++) tr->pgrads[nd->weight][i] += host[i];
+                off += gw_bytes / 4;
+            }
+            if (want_gb) {
+                for (uint32_t i = 0; i < cout; i++) tr->pgrads[nd->bias][i] += host[off + i];
+                off += gb_bytes / 4;
+            }
+            ok = grad_add(tr, nd->inputs[0], host + off, (int64_t)cin * hin * win);
+        }
+        free(host);
     }
     if (goutb) vk_buffer_release(vk, goutb);
     if (gwbuf) vk_buffer_release(vk, gwbuf);
