@@ -59,14 +59,16 @@ compare GPU↔GPU. Run-to-run clock variance on this machine is noticeable
 | 1×1 conv FP32 / FP16 (coop) / INT4×INT8 (coop) | 0.78 / **0.22 / 0.14 ms** | — |
 | ESPCN 720p→2880p FP32 wall / FP16 GPU | 152 ms wall / 62 ms | FP32 14.5 ms / FP16 8.1 ms |
 | ESPCN 720p→2880p (NCNN Vulkan, wall) | — | NCNN FP32 78.9 ms / FP16 76.6 ms |
-| ESRGAN C32/b4 720p→2880p (FP32/FP16 wall) | 1394 / 1558 ms | FP32 3051 ms / FP16 755 ms |
+| ESRGAN C32/b4 720p→2880p (FP32/FP16 wall) | ~1420–1500 / ~1500–1560 ms (GPU ~550–740 / ~480–610 ms) | FP32 3051 ms / FP16 755 ms |
 | FP16 GEMM 2048³ (coop-matrix, wave32-forced) | 7.4 TFLOPS | hipBLASLt ≈ 28–31 TFLOPS |
-| ResNet-18 (224²) | 5.7 ms GPU / 6.6 ms wall | 2.4 ms |
-| MobileNetV3-Small (224²) | 2.3 ms GPU / 3.5 ms wall | 6.0 ms |
-| EfficientNet-B0 (224²) | 8.1 ms GPU / 9.5 ms wall | 10.1 ms |
-| FCN-ResNet50 (256²) | 32.0 ms GPU / 42.2 ms wall | 250 ms |
-| DeepLabV3-ResNet50 (256²) | 43.6 ms GPU / 53.9 ms wall | 435 ms |
-| ConvNeXt-Tiny (224²) | 23.1 ms GPU / 27.9 ms wall | 12.4 ms |
+| ResNet-18 (224²) | 3.9 ms GPU / 4.5 ms wall | 2.7 ms |
+| MobileNetV3-Small (224²) | **1.7 ms GPU / 2.8 ms wall** | 4.8 ms |
+| EfficientNet-B0 (224²) | **5.8 ms GPU / 7.4 ms wall** | 7.9 ms |
+| FCN-ResNet50 (256²) | **24.9 ms GPU / 30.6 ms wall** | 234 ms |
+| DeepLabV3-ResNet50 (256²) | **37.8 ms GPU / 46.9 ms wall** | 399 ms |
+| ConvNeXt-Tiny (224²) | 21.4 ms GPU / 23.0 ms wall | 12.1 ms |
+| ResNet-18 pretrained INT8 PTQ (cos 0.9994, top-1 agrees) | 2.6 ms GPU | — (torch `_int_mm` crashes here) |
+| ResNet-18 pretrained INT4 PTQ (cos 0.844, needs group scales/QAT) | 4.1 ms GPU | — |
 
 **30-model zoo:** 26/30 canonical CNNs (classification, segmentation, SR/restoration,
 style, YOLO-style detection) convert from PyTorch/ONNX and match torch checksums —
