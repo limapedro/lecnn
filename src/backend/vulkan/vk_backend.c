@@ -961,7 +961,7 @@ lecnn_status vk_dispatch_conv_int8w(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_b
     return dispatch(c, c->pipe_conv_int8w, in, w, scales, bias, out, &p, sizeof(p),
                     (wout + 15) / 16, (hout + 7) / 8, n * (cout / ocb));
 }
-typedef struct { uint32_t M, N, K; } gemm_push_t;
+typedef struct { uint32_t M, N, K; uint32_t grid_m, grid_n; } gemm_push_t;
 int vk_has_coop_matrix(vk_ctx* c) { return c && c->has_coop_matrix && c->pipe_gemm_coop != VK_NULL_HANDLE; }
 int vk_subgroup_size(vk_ctx* c) { return c ? (int)c->subgroup_size : 0; }
 typedef struct { conv_gemm_push_t g; uint32_t relu; } conv_gemm_relu_push_t;
@@ -1138,16 +1138,20 @@ lecnn_status vk_dispatch_gemm_coop_f16(vk_ctx* c, vk_buffer* A, vk_buffer* B, vk
                                        uint32_t M, uint32_t N, uint32_t K) {
     if (!vk_has_coop_matrix(c) || (M % 16) || (N % 16) || (K % 16)) return LECNN_ERR_UNSUPPORTED;
     gemm_push_t p = { M, N, K };
-    if (c->force_wave32_ok && c->pipe_gemm_coop_tiled && M % 64 == 0 && N % 64 == 0 && K % 32 == 0)
-        return dispatch(c, c->pipe_gemm_coop_tiled, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 64), 1);
+    if (c->force_wave32_ok && c->pipe_gemm_coop_tiled && M % 64 == 0 && N % 64 == 0 && K % 32 == 0) {
+        gemm_push_t pr = { M, N, K, M / 64, N / 64 };
+        return dispatch(c, c->pipe_gemm_coop_tiled, A, B, NULL, C, NULL, &pr, sizeof(pr), (M / 64) * (N / 64), 1, 1);
+    }
     if (c->subgroup_size >= 64 && c->pipe_gemm_tile128 && M % 128 == 0 && N % 128 == 0 && K % 64 == 0)
         return dispatch(c, c->pipe_gemm_tile128, A, B, NULL, C, NULL, &p, sizeof(p), (M / 128), (N / 128), 1);
     if (c->subgroup_size >= 64 && c->pipe_gemm_bn128 && M % 64 == 0 && N % 128 == 0 && K % 64 == 0)
         return dispatch(c, c->pipe_gemm_bn128, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 128), 1);
     /* BK64 preferred over BK128 variant: measured within clock variance
        on this machine (2.6-7.4 TFLOPS run-to-run); kept for future tuning. */
-    if (c->subgroup_size >= 64 && c->pipe_gemm_coop_tiled64 && M % 64 == 0 && N % 64 == 0 && K % 16 == 0)
-        return dispatch(c, c->pipe_gemm_coop_tiled64, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 64), 1);
+    if (c->subgroup_size >= 64 && c->pipe_gemm_coop_tiled64 && M % 64 == 0 && N % 64 == 0 && K % 16 == 0) {
+        gemm_push_t pr = { M, N, K, M / 64, N / 64 };
+        return dispatch(c, c->pipe_gemm_coop_tiled64, A, B, NULL, C, NULL, &pr, sizeof(pr), (M / 64) * (N / 64), 1, 1);
+    }
     if (c->pipe_gemm_coop_tiled && M % 64 == 0 && N % 64 == 0 && K % 32 == 0)
         return dispatch(c, c->pipe_gemm_coop_tiled, A, B, NULL, C, NULL, &p, sizeof(p), (M / 64), (N / 64), 1);
     return dispatch(c, c->pipe_gemm_coop, A, B, NULL, C, NULL, &p, sizeof(p), (M / 16), (N / 16), 1);

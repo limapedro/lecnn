@@ -12,7 +12,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer ABuf { float16_t a_data[]; };
 layout(set = 0, binding = 1) readonly buffer BBuf { float16_t b_data[]; };
 layout(set = 0, binding = 3) buffer CBuf { float c_data[]; };
-layout(push_constant) uniform Push { uint M, N, K; } p;
+layout(push_constant) uniform Push { uint M, N, K; uint grid_m, grid_n; } p;
 
 shared float16_t As[2][64 * 32];
 shared float16_t Bs[2][32 * 64];
@@ -34,8 +34,16 @@ void load_tile(uint buf, uint m0, uint n0, uint k0) {
 }
 
 void main() {
-    uint m0 = gl_WorkGroupID.x * 64u;
-    uint n0 = gl_WorkGroupID.y * 64u;
+    uint wgflat = gl_WorkGroupID.x;
+    uint group_tiles = 8u * p.grid_n;
+    uint group_id = wgflat / group_tiles;
+    uint first_m = group_id * 8u;
+    uint group_size_m = min(8u, p.grid_m - first_m);
+    uint local_wg = wgflat - group_id * group_tiles;
+    uint tile_m = first_m + (local_wg % group_size_m);
+    uint tile_n = local_wg / group_size_m;
+    uint m0 = tile_m * 64u;
+    uint n0 = tile_n * 64u;
     uint sub = gl_LocalInvocationID.x / gl_SubgroupSize;   /* 0..3 (gl_SubgroupID unreliable on some AMD drivers) */
     uint sm = (sub >> 1) * 32u;            /* subgroup row offset in block */
     uint sn = (sub & 1u) * 32u;            /* subgroup col offset in block */
