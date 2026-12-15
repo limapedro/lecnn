@@ -50,8 +50,7 @@ void load_tile(uint m0, uint n0, uint k0) {
         if (m0 + m < p.cout && k0 + k < p.ktot) {
             uint wi = (m0 + m) * p.ktot + k0 + k;
             uint word = w_data[wi >> 3];
-            q = int((word >> ((wi & 7u) * 4u)) & 0xFu);
-            if (q >= 8) q -= 16;
+            q = int(((word >> ((wi & 7u) * 4u)) & 0xFu) << 28) >> 28;
         }
         As[m * 80u + k] = int8_t(q);
     }
