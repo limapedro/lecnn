@@ -122,6 +122,7 @@ struct vk_ctx {
     uint64_t pend_stg_start[4]; /* stg_total when that batch began */
     uint32_t pending_count;
     VkFence fences[8];          /* round-robin by batch_seq; pending depth 4 < 8 */
+    VkFence wait_fence;         /* reusable fence for fence-based submit_wait */
     /* Hazard-tracked barriers: buffers written since the last barrier in the
        current batch. A dispatch only records a pipeline barrier when it
        actually reads a dirty buffer (replaces barrier-per-dispatch). */
@@ -400,12 +401,18 @@ static VkCommandBuffer begin_cmd(vk_ctx* c) {
 static lecnn_status submit_wait(vk_ctx* c, VkCommandBuffer cmd) {
     VkResult er = vkEndCommandBuffer(cmd);
     if (er != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkEndCommandBuffer failed: %d\n", (int)er); return LECNN_ERR_BACKEND; }
+    if (!c->wait_fence) {
+        VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        if (vkCreateFence(c->device, &fi, NULL, &c->wait_fence) != VK_SUCCESS) return LECNN_ERR_BACKEND;
+    }
+    vkResetFences(c->device, 1, &c->wait_fence);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-    VkResult sr = vkQueueSubmit(c->queue, 1, &si, VK_NULL_HANDLE);
+    VkResult sr = vkQueueSubmit(c->queue, 1, &si, c->wait_fence);
     if (sr != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkQueueSubmit failed: %d\n", (int)sr); return LECNN_ERR_BACKEND; }
-    VkResult wr = vkQueueWaitIdle(c->queue);
-    if (wr != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkQueueWaitIdle failed: %d\n", (int)wr); return LECNN_ERR_BACKEND; }
+    /* Fence wait is much cheaper than vkQueueWaitIdle on WDDM/AMDVLK. */
+    VkResult wr = vkWaitForFences(c->device, 1, &c->wait_fence, VK_TRUE, UINT64_MAX);
+    if (wr != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkWaitForFences failed: %d\n", (int)wr); return LECNN_ERR_BACKEND; }
     vkFreeCommandBuffers(c->device, c->cmd_pool, 1, &cmd);
     return LECNN_OK;
 }
@@ -495,7 +502,9 @@ static void pending_reap(vk_ctx* c, int full) {
 static lecnn_status pending_wait_all(vk_ctx* c, int full) {
     if (!c) return LECNN_ERR_BACKEND;
     if (c->pending_count) {
-        if (vkQueueWaitIdle(c->queue) != VK_SUCCESS) return LECNN_ERR_BACKEND;
+        /* Wait on the batches' own fences (cheaper than vkQueueWaitIdle) */
+        if (vkWaitForFences(c->device, c->pending_count, c->pend_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+            return LECNN_ERR_BACKEND;
     }
     pending_reap(c, full);
     return LECNN_OK;
@@ -1581,6 +1590,7 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->device) vkDeviceWaitIdle(c->device);
     vk_buffer_free_all(c);
     for (uint32_t i = 0; i < 8; i++) if (c->fences[i]) vkDestroyFence(c->device, c->fences[i], NULL);
+    if (c->wait_fence) vkDestroyFence(c->device, c->wait_fence, NULL);
     if (c->time_pool) vkDestroyQueryPool(c->device, c->time_pool, NULL);
     if (c->pipe_conv) vkDestroyPipeline(c->device, c->pipe_conv, NULL);
     if (c->pipe_conv_tiled) vkDestroyPipeline(c->device, c->pipe_conv_tiled, NULL);
