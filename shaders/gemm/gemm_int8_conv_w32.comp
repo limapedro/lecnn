@@ -31,6 +31,7 @@ void epilogue(coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ac
     uint cbase = col0 + (lane & 15u);
     for (uint i = 0u; i < 8u; i++) {
         uint r = rbase + 2u * i;
+        if (r >= p.cout || cbase >= p.hwout) continue;
         float v = float(acc[int(i)]) * (p.act_scale * ws_data[r]) + bias_data[r];
         if (p.relu != 0u && v < 0.0) v = 0.0;
         c_data[r * p.hwout + cbase] = v;
@@ -45,7 +46,7 @@ void load_tile(uint m0, uint n0, uint k0) {
     for (uint idx = tid; idx < 4096u; idx += 128u) {
         uint m = idx >> 6;
         uint k = idx & 63u;
-        As[m * 80u + k] = (k0 + k < p.ktot) ? w_data[(m0 + m) * p.ktot + k0 + k] : int8_t(0);
+        As[m * 80u + k] = (m0 + m < p.cout && k0 + k < p.ktot) ? w_data[(m0 + m) * p.ktot + k0 + k] : int8_t(0);
     }
     for (uint idx = tid; idx < 4096u; idx += 128u) {
         uint kk = idx >> 6;

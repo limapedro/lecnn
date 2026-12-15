@@ -123,6 +123,8 @@ lecnn_status vk_dispatch_reduce_bias_grad(vk_ctx* ctx, vk_buffer* gout, vk_buffe
 lecnn_status vk_dispatch_convert_f32_to_f16(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count);
 lecnn_status vk_dispatch_convert_f16_to_f32(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count);
 lecnn_status vk_dispatch_convert_i8_to_f32(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count, float scale);
+lecnn_status vk_dispatch_dequant_weights(vk_ctx* ctx, vk_buffer* src, vk_buffer* scales, vk_buffer* out,
+                                         uint64_t count, uint32_t per_oc, uint32_t mode);
 lecnn_status vk_dispatch_convert_f32_to_i8(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count, float scale);
 /* INT4xINT8 coop GEMM (Wave64/subgroup64 only): packedW = int4 nibbles 8/word,
  * act = int8 [K,N], out = int32 scratch [M,N]. Then dequant_i32 epilogue. */

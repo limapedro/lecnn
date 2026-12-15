@@ -78,7 +78,13 @@ def node_bytes(nd):
     )
 
 
-def convert(onnx_path, out_path):
+LECNN_I8 = 2
+LECNN_I4 = 4
+
+
+def convert(onnx_path, out_path, quant=None):
+    """quant: optional {'weights': {onnx_init_name: 'i8'|'i4'}, 'acts': {onnx_tensor_name: scale}}
+    Weight quantization is applied at write time (after BN folding)."""
     model = onnx.load(onnx_path)
     try:
         model = onnx.shape_inference.infer_shapes(model)
@@ -145,10 +151,10 @@ def convert(onnx_path, out_path):
     slot_arrays = {}  # slot idx -> np array (for weight folding)
     ignored = set()   # names of dummy (shape-plumbing) slots
 
-    def add_slot(name, dtype, dims, flags, shape, array=None):
+    def add_slot(name, dtype, dims, flags, shape, array=None, scales=None):
         idx = len(slots)
         slots.append(dict(dtype=dtype, dims=dims, flags=flags,
-                          shape=list(shape), array=array))
+                          shape=list(shape), array=array, scales=list(scales or [])))
         if name:
             name_to_slot[name] = idx
         if array is not None:
@@ -217,7 +223,13 @@ def convert(onnx_path, out_path):
         nodes.append(nd)
         return nd
 
+    quant_w = (quant or {}).get("weights", {})
+    quant_a = (quant or {}).get("acts", {})
+    quant_w_slots = {}  # slot idx -> 'i8'|'i4' (applied at write time, after BN folding)
+
     def new_out(name, dims=4, shape=(1, 1, 1, 1)):
+        if name and name in quant_a:
+            return add_slot(name, LECNN_I8, dims, 0, list(shape), scales=[float(quant_a[name])])
         return add_slot(name, LECNN_F32, dims, 0, list(shape))
 
     def zero_bias(cout):
@@ -387,6 +399,8 @@ def convert(onnx_path, out_path):
                 raise ValueError("asymmetric padding not supported")
             x = slot_of(node.input[0])
             w = slot_of(node.input[1])
+            if node.input[1] in quant_w:
+                quant_w_slots[w] = quant_w[node.input[1]]
             cout = int(slot_arrays[w].shape[0])
             if len(node.input) > 2 and node.input[2]:
                 b = slot_of(node.input[2])
@@ -593,9 +607,19 @@ def convert(onnx_path, out_path):
                 name_to_slot[out_name] = slot_of(node.input[0])
                 continue
             acc = slot_of(node.input[0])
+            # INT8 propagation: if every input is I8 with the same scale, outputs stay I8.
+            in_slots = [slot_of(nm) for nm in node.input]
+            cat_scale = None
+            if all(slots[s]["dtype"] == LECNN_I8 for s in in_slots):
+                sc0 = slots[in_slots[0]]["scales"]
+                if sc0 and all(slots[s]["scales"][:1] == sc0[:1] for s in in_slots):
+                    cat_scale = float(sc0[0])
             for j, nm in enumerate(node.input[1:]):
                 last = j == len(node.input) - 2
-                s = new_out(out_name) if last else new_out(None)
+                if cat_scale is not None:
+                    s = add_slot(out_name if last else None, LECNN_I8, 4, 0, [1, 1, 1, 1], scales=[cat_scale])
+                else:
+                    s = new_out(out_name) if last else new_out(None)
                 emit(OP_CONCAT, [acc, slot_of(nm)], s, axis=1)
                 acc = s
         elif op == "Clip":
@@ -761,13 +785,37 @@ def convert(onnx_path, out_path):
         f.write(struct.pack("<5I", 5, len(slots), len(nodes), input_slot, output_slot))
         for si, s in enumerate(slots):
             shape = (list(s["shape"]) + [1, 1, 1, 1])[:4]
-            f.write(struct.pack("<3I", s["dtype"], s["dims"], s["flags"]))
-            f.write(struct.pack("<4q", *shape))
             arr = slot_arrays.get(si)
+            dtype = s["dtype"]
+            scales = list(s.get("scales") or [])
             payload = arr.tobytes(order="C") if (arr is not None and (s["flags"] & WEIGHT)) else b""
+            if si in quant_w_slots and arr is not None:
+                mode = quant_w_slots[si]
+                cout = int(arr.shape[0])
+                flat = arr.reshape(cout, -1)
+                mx = np.maximum(np.abs(flat).max(axis=1), 1e-12)
+                if mode == "i8":
+                    sc = (mx / 127.0).astype(np.float32)
+                    q = np.clip(np.rint(flat / sc[:, None]), -128, 127).astype(np.int8)
+                    payload = q.tobytes(order="C")
+                    dtype = LECNN_I8
+                    scales = [float(v) for v in sc]
+                else:  # i4: scale=max/7, pack 2 per byte (even index = low nibble)
+                    sc = (mx / 7.0).astype(np.float32)
+                    q = np.clip(np.rint(flat / sc[:, None]), -8, 7).astype(np.int64)
+                    scales = [float(v) for v in sc]
+                    nib = (q & 0xF).reshape(-1)
+                    if nib.size % 2:
+                        nib = np.concatenate([nib, np.zeros(1, dtype=np.int64)])
+                    payload = (nib[0::2] | (nib[1::2] << 4)).astype(np.uint8).tobytes()
+                    dtype = LECNN_I4
+            f.write(struct.pack("<3I", dtype, s["dims"], s["flags"]))
+            f.write(struct.pack("<4q", *shape))
             f.write(struct.pack("<Q", len(payload)))
             f.write(payload)
-            f.write(struct.pack("<I", 0))  # no per-channel scales in converted FP32 models
+            f.write(struct.pack("<I", len(scales)))
+            if scales:
+                f.write(struct.pack("<%df" % len(scales), *[float(v) for v in scales]))
         for n in nodes:
             f.write(node_bytes(n))
     print(f"wrote {out_path}: {len(slots)} slots, {len(nodes)} nodes")
