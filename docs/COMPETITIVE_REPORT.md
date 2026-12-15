@@ -16,7 +16,9 @@
 
 | Workload | LeCNN | PyTorch-ROCm | NCNN (Vulkan) | Verdict |
 |---|---|---|---|---|
-| ResNet-18 224² | 5.7 ms GPU | 2.4 ms | — | 🔴 2.4× behind |
+| ResNet-18 224² | 3.9 ms GPU (2.5 ms best run) | 2.7 ms | 3.0 ms FP32 / 1.44 ms FP16 wall | 🟡 near parity FP32; NCNN FP16 ahead |
+| ResNet-18 pretrained INT8 PTQ | 2.6 ms GPU, cosine 0.9994, top-1 agrees | — (`_int_mm` crashes) | no INT4 | 🟢 moat working |
+| ESPCN training step 128² | 5.4 ms (FP32), 5.5 ms (FP16) | 1.7 ms median | n/a (no training) | 🔴 3× behind; was 91 ms before GPU backward |
 | ConvNeXt-Tiny 224² | 23.1 ms | 12.4 ms | — | 🔴 1.9× behind |
 | MobileNetV3-S 224² | **2.3 ms** | 6.0 ms | — | 🟢 2.6× ahead |
 | EfficientNet-B0 224² | **8.1 ms** | 10.1 ms | — | 🟢 ahead |
@@ -115,6 +117,15 @@ tuning; INT4 1×1 5.6×. On MobileNet-class graphs (already winning in FP32) INT
 compounds the lead; on ResNet it closes most of the MIOpen gap without Winograd.
 
 ## 5. Roadmap to "beat them" (prioritized)
+
+*Status update after the optimization session that followed this report:*
+Phase 0 done (INT guards relaxed with bounds-guarded tiles, Conv→act folding via
+epilogue/in-place reuse, error-path batch cleanup, liveness table). Phase 1 largely
+done (INT8 chain end-to-end: dequant-to-FP32 path + fused GEMMs + PTQ tool +
+pretrained ResNet-18 INT8 cosine 0.9994; INT4 needs group scales/QAT). FP32 GPU
+backward landed (training 91→5.4 ms/step). Winograd F(2,3) landed (ResNet-18
+5.5→2.5–3.9 ms GPU). Remaining: capture/replay + device-resident training,
+GEMM tuning beyond rasterization, INT4 group scales, detection postprocess ops.
 
 **Phase 0 — free wins (days):** error-path batch cleanup; enable INT8/INT4 3×3 guards
 (+ correctness gates); converter Conv→act folding + epilogue act descriptor
