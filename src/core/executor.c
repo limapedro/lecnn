@@ -205,20 +205,37 @@ static void f32_write_to_tensor(const float* src, lecnn_tensor* dst) {
     } else if (dst->data) memcpy(dst->data, src, (size_t)n * 4);
 }
 
-/* last node index consuming slot (UINT32_MAX if output/weight/persistent) */
-static uint32_t last_use(const lecnn_graph* g, uint32_t slot) {
-    uint32_t last = UINT32_MAX;
+/* Precomputed last-use table: slot -> last node index consuming it
+   (UINT32_MAX if never consumed). Built once per execute (was O(N^2) rescans). */
+static uint32_t* build_last_use_table(const lecnn_graph* g) {
+    uint32_t* lut = (uint32_t*)malloc((g->slot_count ? g->slot_count : 1) * sizeof(uint32_t));
+    if (!lut) return NULL;
+    for (uint32_t s = 0; s < g->slot_count; s++) lut[s] = UINT32_MAX;
     for (uint32_t i = 0; i < g->node_count; i++) {
         const lecnn_node* n = &g->nodes[i];
-        for (uint32_t k = 0; k < n->input_count; k++) if (n->inputs[k] == slot) last = i;
+        for (uint32_t k = 0; k < n->input_count; k++)
+            if (n->inputs[k] < g->slot_count) lut[n->inputs[k]] = i;
     }
-    return last;
+    return lut;
 }
 
-static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, int save_acts);
-lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) { return graph_execute_impl(ctx, graph, 0); }
-lecnn_status lecnn_graph_forward_save(lecnn_context* ctx, lecnn_graph* graph) { return graph_execute_impl(ctx, graph, 1); }
-static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, int save_acts) {
+static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, int save_acts, const uint32_t* last_use_lut);
+static lecnn_status execute_guarded(lecnn_context* ctx, lecnn_graph* graph, int save_acts) {
+    uint32_t* lut = build_last_use_table(graph);
+    lecnn_status st = lut ? graph_execute_impl(ctx, graph, save_acts, lut) : LECNN_ERR_OUT_OF_MEMORY;
+    free(lut);
+    if (st != LECNN_OK && ctx && ctx->backend == LECNN_BACKEND_VULKAN) {
+        /* Mid-graph error returns skip vk_batch_end; always restore a usable
+           batching state so one bad node cannot poison the context. */
+#ifdef LECNN_WITH_VULKAN
+        vk_batch_end((vk_ctx*)ctx->vk);
+#endif
+    }
+    return st;
+}
+lecnn_status lecnn_graph_execute(lecnn_context* ctx, lecnn_graph* graph) { return execute_guarded(ctx, graph, 0); }
+lecnn_status lecnn_graph_forward_save(lecnn_context* ctx, lecnn_graph* graph) { return execute_guarded(ctx, graph, 1); }
+static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, int save_acts, const uint32_t* last_use_lut) {
     if (!ctx || !graph || graph->input_slot >= graph->slot_count) return LECNN_ERR_INVALID_ARGUMENT;
     double t0 = now_ms();
     lecnn_tensor* input = &graph->slots[graph->input_slot];
@@ -869,7 +886,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                 uint32_t s = nd->inputs[k];
                 if (s == graph->output_slot) continue;
                 if (graph->slots[s].flags & LECNN_TENSOR_WEIGHT) continue;
-                if (!save_acts && last_use(graph, s) == i && s != nd->output) {
+                if (!save_acts && last_use_lut[s] == i && s != nd->output) {
                     if (graph->slots[s].device_buffer) vk_buffer_release(vk, (vk_buffer*)graph->slots[s].device_buffer);
                     graph->slots[s].device_buffer = NULL;
                     if (s != graph->input_slot) { free(graph->slots[s].data); graph->slots[s].data = NULL; }
@@ -1028,7 +1045,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
         for (uint32_t k = 0; k < nd->input_count; k++) {
             uint32_t s = nd->inputs[k];
             if (s == graph->output_slot || (graph->slots[s].flags & LECNN_TENSOR_WEIGHT)) continue;
-            if (!save_acts && last_use(graph, s) == i && s != nd->output && s != graph->input_slot) {
+            if (!save_acts && last_use_lut[s] == i && s != nd->output && s != graph->input_slot) {
                 free(graph->slots[s].data); graph->slots[s].data = NULL;
             }
         }
