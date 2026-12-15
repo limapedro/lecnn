@@ -550,7 +550,9 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         if (!bbuf) return LECNN_ERR_BACKEND;
                     } else { static vk_buffer* zero_buf = NULL; (void)zero_buf; /* bias required by shader; graphs always provide one */ return LECNN_ERR_INVALID_ARGUMENT; }
                     uint32_t dilh = nd->kernel_h ? nd->kernel_h : 1, dilw = nd->kernel_w ? nd->kernel_w : 1;
-                    if (dilh == 1 && dilw == 1 && w->shape[2] == 3 && w->shape[3] == 3) {
+                    static int no_wino = -1;
+                    if (no_wino < 0) no_wino = getenv("LECNN_NO_WINOGRAD") ? 1 : 0;
+                    if (!no_wino && dilh == 1 && dilw == 1 && w->shape[2] == 3 && w->shape[3] == 3) {
                         lecnn_status wst = vk_dispatch_conv_winograd(vk, cinbuf, wbuf, bbuf, coutbuf,
                             (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
                             (uint32_t)w->shape[0], 3, 3,
