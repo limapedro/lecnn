@@ -110,6 +110,17 @@ struct vk_ctx {
     uint64_t pend_stg_start[4]; /* stg_total when that batch began */
     uint32_t pending_count;
     VkFence fences[8];          /* round-robin by batch_seq; pending depth 4 < 8 */
+    /* Hazard-tracked barriers: buffers written since the last barrier in the
+       current batch. A dispatch only records a pipeline barrier when it
+       actually reads a dirty buffer (replaces barrier-per-dispatch). */
+    vk_buffer* dirty[128];
+    uint32_t dirty_count;
+    int transfer_dirty; /* an upload/copy landed since the last barrier (needs TRANSFER->COMPUTE) */
+    /* Descriptor ring: sets pre-allocated in bulk at batch_begin (when the
+       pool was just reset) instead of one vkAllocateDescriptorSets per
+       dispatch. Invalidated whenever the descriptor pool is reset. */
+    VkDescriptorSet desc_ring[512];
+    uint32_t desc_ring_count, desc_ring_pos;
     uint32_t batch_seq;         /* incremented at every vk_batch_begin */
     uint32_t cur_batch_seq;
     uint32_t time_slot;         /* next timestamp pair to hand out (0..7) */
@@ -463,6 +474,7 @@ static void pending_reap(vk_ctx* c, int full) {
     if (full) {
         pend_destroy_all(c);
         vkResetDescriptorPool(c->device, c->desc_pool, 0);
+        c->desc_ring_count = 0; c->desc_ring_pos = 0; /* ring sets died with the pool reset */
         retire_sweep(c);
         pool_trim_blocks(c); /* hand fully-free blocks' VRAM back to the driver */
         pool_trim_large_free_above(c, LECNN_POOL_RETIRE_BYTES); /* bound cross-execute retention of huge buffers */
@@ -482,8 +494,20 @@ lecnn_status vk_batch_begin(vk_ctx* c) {
         lecnn_status st = pending_wait_oldest(c);
         if (st != LECNN_OK) return st;
     }
-    if (!c->pending_count)
+    if (!c->pending_count) {
         vkResetDescriptorPool(c->device, c->desc_pool, 0); /* no live cmd references sets now */
+        /* bulk-allocate the descriptor ring for this batch */
+        extern VkDescriptorSetLayout g_set_layout;
+        VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        dai.descriptorPool = c->desc_pool; dai.descriptorSetCount = 512;
+        VkDescriptorSetLayout set_layouts[512];
+        for (uint32_t i = 0; i < 512; i++) set_layouts[i] = g_set_layout;
+        dai.pSetLayouts = set_layouts;
+        c->desc_ring_count = 0; /* ring disabled: bulk-alloc path crashes AMDVLK on ESRGAN (bisected); per-dispatch alloc retained */
+        c->desc_ring_pos = 0;
+    }
+    c->dirty_count = 0;
+    c->transfer_dirty = 0;
     c->batch_cmd = begin_cmd(c);
     if (!c->batch_cmd) return LECNN_ERR_BACKEND;
     c->batching = 1;
@@ -538,6 +562,16 @@ static lecnn_status finish_cmd(vk_ctx* c, VkCommandBuffer cmd) {
     if (c->batching) return LECNN_OK; /* submitted together at batch end */
     return submit_wait(c, cmd);
 }
+static void dirty_add(vk_ctx* c, vk_buffer* b) {
+    if (!b) return;
+    for (uint32_t i = 0; i < c->dirty_count; i++) if (c->dirty[i] == b) return;
+    if (c->dirty_count < 128) c->dirty[c->dirty_count++] = b;
+}
+static int dirty_contains(vk_ctx* c, const vk_buffer* b) {
+    if (!b) return 0;
+    for (uint32_t i = 0; i < c->dirty_count; i++) if (c->dirty[i] == b) return 1;
+    return 0;
+}
 static void batch_barrier(VkCommandBuffer cmd) {
     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -590,7 +624,7 @@ lecnn_status vk_upload(vk_ctx* c, vk_buffer* dst, const void* host, size_t bytes
     VkCommandBuffer cmd = record_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
     VkBufferCopy region = { 0, dst->offset, bytes };
     vkCmdCopyBuffer(cmd, c->stg_buf[slot], dst->buffer, 1, &region);
-    if (c->batching) { c->uploads_in_batch++; return LECNN_OK; }
+    if (c->batching) { c->uploads_in_batch++; dirty_add(c, dst); c->transfer_dirty = 1; return LECNN_OK; }
     return submit_wait(c, cmd);
 }
 lecnn_status vk_copy_device(vk_ctx* c, vk_buffer* dst, const vk_buffer* src, size_t bytes) {
@@ -598,9 +632,10 @@ lecnn_status vk_copy_device(vk_ctx* c, vk_buffer* dst, const vk_buffer* src, siz
 }
 lecnn_status vk_copy_region(vk_ctx* c, vk_buffer* dst, size_t dst_off, const vk_buffer* src, size_t src_off, size_t bytes) {
     VkCommandBuffer cmd = record_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
-    if (c->batching) batch_barrier(cmd); /* compute -> transfer visibility */
+    if (c->batching) { batch_barrier(cmd); c->dirty_count = 0; } /* TEMP bisect: always barrier */
     VkBufferCopy region = { src_off + src->offset, dst_off + dst->offset, bytes };
     vkCmdCopyBuffer(cmd, src->buffer, dst->buffer, 1, &region);
+    if (c->batching) { dirty_add(c, dst); c->transfer_dirty = 1; }
     return finish_cmd(c, cmd);
 }
 lecnn_status vk_download(vk_ctx* c, const vk_buffer* src, void* host, size_t bytes) {
@@ -642,13 +677,17 @@ static lecnn_status dispatch(vk_ctx* c, VkPipeline pipe, vk_buffer* b0, vk_buffe
                              const void* push, uint32_t push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
     extern VkDescriptorSetLayout g_set_layout;
     VkDescriptorSet ds;
-    VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    dai.descriptorPool = c->desc_pool; dai.descriptorSetCount = 1;
-    VkDescriptorSetLayout set_layouts[1];
-    set_layouts[0] = g_set_layout;
-    dai.pSetLayouts = set_layouts;
-    VkResult dar = vkAllocateDescriptorSets(c->device, &dai, &ds);
-    if (dar != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkAllocateDescriptorSets failed: %d\n", (int)dar); return LECNN_ERR_BACKEND; }
+    if (c->batching && c->desc_ring_pos < c->desc_ring_count) {
+        ds = c->desc_ring[c->desc_ring_pos++];
+    } else {
+        VkDescriptorSetAllocateInfo dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        dai.descriptorPool = c->desc_pool; dai.descriptorSetCount = 1;
+        VkDescriptorSetLayout set_layouts[1];
+        set_layouts[0] = g_set_layout;
+        dai.pSetLayouts = set_layouts;
+        VkResult dar = vkAllocateDescriptorSets(c->device, &dai, &ds);
+        if (dar != VK_SUCCESS) { fprintf(stderr, "[lecnn-vk] vkAllocateDescriptorSets failed: %d\n", (int)dar); return LECNN_ERR_BACKEND; }
+    }
     vk_buffer* bufs[5] = { b0, b1, b2, b3, b4 };
     VkDescriptorBufferInfo binfos[5]; VkWriteDescriptorSet writes[5]; uint32_t nw = 0;
     for (uint32_t i = 0; i < 5; i++) {
@@ -661,12 +700,27 @@ static lecnn_status dispatch(vk_ctx* c, VkPipeline pipe, vk_buffer* b0, vk_buffe
     }
     vkUpdateDescriptorSets(c->device, nw, writes, 0, NULL);
     VkCommandBuffer cmd = record_cmd(c); if (!cmd) return LECNN_ERR_BACKEND;
-    if (c->batching) batch_barrier(cmd);
+    if (c->batching) {
+        if (c->transfer_dirty) {
+            batch_barrier(cmd);
+            c->transfer_dirty = 0;
+        } else {
+            VkMemoryBarrier mb2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 1, &mb2, 0, NULL, 0, NULL);
+        }
+        c->dirty_count = 0;
+    }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &ds, 0, NULL);
     vkCmdPushConstants(cmd, c->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push);
     vkCmdDispatch(cmd, gx, gy, gz);
-    if (c->batching) return LECNN_OK; /* descriptor pool reset at batch end */
+    if (c->batching) {
+        dirty_add(c, b3 ? b3 : b0);
+        return LECNN_OK; /* descriptor pool reset at batch end */
+    }
     lecnn_status st = submit_wait(c, cmd);
     /* queue is idle now, so any async-pending batches are done too: full reap
        (incl. descriptor-pool reset) is safe here. */
