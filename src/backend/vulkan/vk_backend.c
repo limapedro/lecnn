@@ -8,6 +8,7 @@
 #include "conv_tiled_f16_comp_spv.h"
 #include "conv_f16_direct_comp_spv.h"
 #include "conv_int4_comp_spv.h"
+#include "conv_int8w_comp_spv.h"
 #include "gemm_coop_f16_comp_spv.h"
 #include "gemm_coop_f16_tiled_comp_spv.h"
 #include "gemm_coop_f16_tiled64_comp_spv.h"
@@ -72,7 +73,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_dil, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradw_w32, pipe_gradx, pipe_gradx_w32, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias, pipe_act, pipe_pool, pipe_softmax, pipe_caffine, pipe_resize, pipe_transpose, pipe_linear, pipe_sub, pipe_div, pipe_bbcast, pipe_slice_ch, pipe_chshuffle, pipe_ew4, pipe_gap, pipe_ln;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_dil, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_conv_int8w, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradw_w32, pipe_gradx, pipe_gradx_w32, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias, pipe_act, pipe_pool, pipe_softmax, pipe_caffine, pipe_resize, pipe_transpose, pipe_linear, pipe_sub, pipe_div, pipe_bbcast, pipe_slice_ch, pipe_chshuffle, pipe_ew4, pipe_gap, pipe_ln;
     int has_coop_matrix;
     int has_subgroup_size_control;
     int force_wave32_ok; /* driver allows requiredSubgroupSize=32 for compute */
@@ -827,13 +828,29 @@ lecnn_status vk_dispatch_conv_f16_direct(vk_ctx* c, vk_buffer* in, vk_buffer* w,
 lecnn_status vk_dispatch_conv_int4(vk_ctx* c, vk_buffer* in, vk_buffer* wpacked, vk_buffer* scales,
                                    vk_buffer* bias, vk_buffer* out,
                                    uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
-                                   uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, uint32_t relu) {
-    if (!c->pipe_conv_int4) return LECNN_ERR_BACKEND;
-    conv_push_t p = { n, cin, h, wd, cout, kh, kw, sh, sw, ph, pw, relu, 1, 1 };
-    uint32_t hout = (h + 2u * (uint32_t)ph - kh) / sh + 1;
-    uint32_t wout = (wd + 2u * (uint32_t)pw - kw) / sw + 1;
+                                   uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw,
+                                   uint32_t relu, uint32_t dil_h, uint32_t dil_w) {
+    if (!c->pipe_conv_int4) return LECNN_ERR_UNSUPPORTED;
+    uint32_t ocb = (cout % 4 == 0) ? 4 : 1;
+    conv_dil_push_t p = { n, cin, h, wd, cout, kh, kw, sh, sw, ph, pw, relu, 1, ocb, dil_h, dil_w };
+    uint32_t hout = (h + 2u * (uint32_t)ph - ((kh - 1) * dil_h + 1)) / sh + 1;
+    uint32_t wout = (wd + 2u * (uint32_t)pw - ((kw - 1) * dil_w + 1)) / sw + 1;
     return dispatch(c, c->pipe_conv_int4, in, wpacked, scales, bias, out, &p, sizeof(p),
-                    (wout + 15) / 16, (hout + 7) / 8, n * cout);
+                    (wout + 15) / 16, (hout + 7) / 8, n * (cout / ocb));
+}
+lecnn_status vk_dispatch_conv_int8w(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* scales,
+                                    vk_buffer* bias, vk_buffer* out,
+                                    uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
+                                    uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw,
+                                    uint32_t relu, uint32_t groups, uint32_t dil_h, uint32_t dil_w) {
+    if (!c->pipe_conv_int8w) return LECNN_ERR_UNSUPPORTED;
+    uint32_t grp = groups ? groups : 1;
+    uint32_t ocb = (grp == 1 && cout % 4 == 0) ? 4 : 1;
+    conv_dil_push_t p = { n, cin, h, wd, cout, kh, kw, sh, sw, ph, pw, relu, grp, ocb, dil_h, dil_w };
+    uint32_t hout = (h + 2u * (uint32_t)ph - ((kh - 1) * dil_h + 1)) / sh + 1;
+    uint32_t wout = (wd + 2u * (uint32_t)pw - ((kw - 1) * dil_w + 1)) / sw + 1;
+    return dispatch(c, c->pipe_conv_int8w, in, w, scales, bias, out, &p, sizeof(p),
+                    (wout + 15) / 16, (hout + 7) / 8, n * (cout / ocb));
 }
 typedef struct { uint32_t M, N, K; } gemm_push_t;
 int vk_has_coop_matrix(vk_ctx* c) { return c && c->has_coop_matrix && c->pipe_gemm_coop != VK_NULL_HANDLE; }
@@ -1301,6 +1318,7 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     if (has_fp16) c->pipe_conv_tiled_f16 = make_pipeline(c, conv_tiled_f16_comp_spv, sizeof(conv_tiled_f16_comp_spv) / 4);
     if (has_fp16) c->pipe_conv_f16_direct = make_pipeline(c, conv_f16_direct_comp_spv, sizeof(conv_f16_direct_comp_spv) / 4);
     c->pipe_conv_int4 = make_pipeline(c, conv_int4_comp_spv, sizeof(conv_int4_comp_spv) / 4);
+    c->pipe_conv_int8w = make_pipeline(c, conv_int8w_comp_spv, sizeof(conv_int8w_comp_spv) / 4);
     c->has_coop_matrix = has_coop;
     if (has_coop) {
         c->pipe_gemm_coop = make_pipeline(c, gemm_coop_f16_comp_spv, sizeof(gemm_coop_f16_comp_spv) / 4);
@@ -1384,6 +1402,7 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_conv_tiled_f16) vkDestroyPipeline(c->device, c->pipe_conv_tiled_f16, NULL);
     if (c->pipe_conv_f16_direct) vkDestroyPipeline(c->device, c->pipe_conv_f16_direct, NULL);
     if (c->pipe_conv_int4) vkDestroyPipeline(c->device, c->pipe_conv_int4, NULL);
+    if (c->pipe_conv_int8w) vkDestroyPipeline(c->device, c->pipe_conv_int8w, NULL);
     if (c->pipe_gemm_coop) vkDestroyPipeline(c->device, c->pipe_gemm_coop, NULL);
     if (c->pipe_gemm_coop_tiled) vkDestroyPipeline(c->device, c->pipe_gemm_coop_tiled, NULL);
     if (c->pipe_gemm_coop_tiled64) vkDestroyPipeline(c->device, c->pipe_gemm_coop_tiled64, NULL);

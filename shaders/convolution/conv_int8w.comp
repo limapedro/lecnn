@@ -1,0 +1,66 @@
+#version 450
+/* INT8 weight-only convolution: int8 weights dequantized in-shader by
+ * per-output-channel scales, FP32 activations/accumulation. OCB=1/4,
+ * grouped + dilation supported (mirrors conv.comp/conv_dil.comp structure). */
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer Input { float in_data[]; };
+layout(set = 0, binding = 1) readonly buffer Weight { int8_t w_data[]; };
+layout(set = 0, binding = 2) readonly buffer Scales { float s_data[]; };
+layout(set = 0, binding = 3) readonly buffer Bias { float b_data[]; };
+layout(set = 0, binding = 4) buffer Output { float out_data[]; };
+layout(push_constant) uniform Push {
+    uint n, cin, h, w, cout, kh, kw, stride_h, stride_w;
+    int pad_h, pad_w;
+    uint relu;
+    uint groups;
+    uint ocb;
+    uint dil_h, dil_w;
+} p;
+void main() {
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    uint z = gl_GlobalInvocationID.z;
+    uint kh_eff = (p.kh - 1u) * p.dil_h + 1u;
+    uint kw_eff = (p.kw - 1u) * p.dil_w + 1u;
+    uint hout = (p.h + 2u * uint(p.pad_h) - kh_eff) / p.stride_h + 1u;
+    uint wout = (p.w + 2u * uint(p.pad_w) - kw_eff) / p.stride_w + 1u;
+    uint oc_groups = p.cout / p.ocb;
+    if (oy >= hout || ox >= wout || z >= p.n * oc_groups) return;
+    uint oc_base = (z % oc_groups) * p.ocb;
+    uint n = z / oc_groups;
+    uint cin_pg = p.cin / p.groups;
+    uint cout_pg = p.cout / p.groups;
+    uint g = oc_base / cout_pg; /* valid: ocb==1 or groups==1 */
+    float acc0 = b_data[oc_base];
+    float acc1 = b_data[oc_base + min(1u, p.ocb - 1u)];
+    float acc2 = b_data[oc_base + min(2u, p.ocb - 1u)];
+    float acc3 = b_data[oc_base + min(3u, p.ocb - 1u)];
+    float sc0 = s_data[oc_base];
+    float sc1 = s_data[oc_base + min(1u, p.ocb - 1u)];
+    float sc2 = s_data[oc_base + min(2u, p.ocb - 1u)];
+    float sc3 = s_data[oc_base + min(3u, p.ocb - 1u)];
+    for (uint ic0 = 0; ic0 < cin_pg; ic0++) {
+        uint ic = g * cin_pg + ic0;
+        for (uint ky = 0; ky < p.kh; ky++)
+        for (uint kx = 0; kx < p.kw; kx++) {
+            int iy = int(oy * p.stride_h + ky * p.dil_h) - p.pad_h;
+            int ix = int(ox * p.stride_w + kx * p.dil_w) - p.pad_w;
+            if (iy < 0 || ix < 0 || iy >= int(p.h) || ix >= int(p.w)) continue;
+            float iv = in_data[((n * p.cin + ic) * p.h + uint(iy)) * p.w + uint(ix)];
+            uint wbase = ((oc_base * cin_pg + ic0) * p.kh + ky) * p.kw + kx;
+            uint wstride = cin_pg * p.kh * p.kw;
+            acc0 += iv * float(w_data[wbase]) * sc0;
+            if (p.ocb > 1u) acc1 += iv * float(w_data[wbase + wstride]) * sc1;
+            if (p.ocb > 2u) acc2 += iv * float(w_data[wbase + 2u * wstride]) * sc2;
+            if (p.ocb > 3u) acc3 += iv * float(w_data[wbase + 3u * wstride]) * sc3;
+        }
+    }
+    uint obase = ((n * p.cout + oc_base) * hout + oy) * wout + ox;
+    uint ostride = hout * wout;
+    if (p.relu != 0u) { acc0 = max(acc0, 0.0); acc1 = max(acc1, 0.0); acc2 = max(acc2, 0.0); acc3 = max(acc3, 0.0); }
+    out_data[obase] = acc0;
+    if (p.ocb > 1u) out_data[obase + ostride] = acc1;
+    if (p.ocb > 2u) out_data[obase + 2u * ostride] = acc2;
+    if (p.ocb > 3u) out_data[obase + 3u * ostride] = acc3;
+}

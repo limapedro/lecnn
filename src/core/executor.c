@@ -404,6 +404,8 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         vk_buffer* bbuf4 = upload_weight(vk, bt);
                         if (!bbuf4) return LECNN_ERR_BACKEND;
                         vk_buffer* wpbuf = (vk_buffer*)w->device_buffer;
+                        int q_stale = (!wpbuf || w->device_version != w->version);
+                        if (q_stale && wpbuf) { vk_buffer_release(vk, wpbuf); wpbuf = NULL; w->device_buffer = NULL; }
                         if (!wpbuf) {
                             int64_t wn = lecnn_tensor_numel(w);
                             uint32_t nwords = (uint32_t)((wn + 7) / 8);
@@ -419,9 +421,11 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             free(words);
                             if (us != LECNN_OK) return us;
                             w->device_buffer = wpbuf;
+                            w->device_version = w->version; /* packed form now current */
                         }
                         vk_buffer* sbuf = (vk_buffer*)w->device_buffer2;
-                        if (!sbuf) {
+                        if (!sbuf || q_stale) {
+                            if (sbuf) { vk_buffer_release(vk, sbuf); sbuf = NULL; w->device_buffer2 = NULL; }
                             sbuf = vk_buffer_acquire(vk, (size_t)w->shape[0] * 4);
                             if (!sbuf || vk_upload(vk, sbuf, w->scales, (size_t)w->shape[0] * 4) != LECNN_OK) return LECNN_ERR_BACKEND;
                             w->device_buffer2 = sbuf;
@@ -435,8 +439,8 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             if (fs == LECNN_OK) break;
                             if (fs != LECNN_ERR_UNSUPPORTED) return fs;
                         }
-                        if (in->dtype == LECNN_I8 || nd->kernel_h > 1 || nd->kernel_w > 1) {
-                            /* Fallback (also for dilated): flush, dequantize both, CPU conv, upload. */
+                        if (in->dtype == LECNN_I8 || nd->groups > 1) {
+                            /* Fallback: flush, dequantize both, CPU conv, upload. (ocb kernel handles dilation) */
                             {
                                 lecnn_tensor fin, dw4, fo4;
                                 memset(&fin, 0, sizeof(fin)); memset(&dw4, 0, sizeof(dw4)); memset(&fo4, 0, sizeof(fo4));
@@ -459,16 +463,19 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         if (vk_dispatch_conv_int4(vk, cinbuf, wpbuf, sbuf, bbuf4, coutbuf,
                             (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
                             (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
-                            nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->relu) != LECNN_OK) return LECNN_ERR_BACKEND;
+                            nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->relu,
+                            nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1) != LECNN_OK) return LECNN_ERR_BACKEND;
                         break;
                     }
                     if (w->dtype == LECNN_I8) { /* INT8xINT8 coop implicit GEMM (any k, stride 1) */
                         if (!w->scales || w->num_scales < (uint32_t)w->shape[0] || nd->bias == UINT32_MAX) return LECNN_ERR_INVALID_ARGUMENT;
                         lecnn_tensor* bt = &graph->slots[nd->bias];
                         vk_buffer* bbuf8 = upload_weight(vk, bt);
-                        vk_buffer* wbuf8 = upload_weight(vk, w);
                         vk_buffer* sbuf8 = (vk_buffer*)w->device_buffer2;
-                        if (!sbuf8) {
+                        int q8_stale = (!sbuf8 || w->device_version != w->version);
+                        vk_buffer* wbuf8 = upload_weight(vk, w);
+                        if (q8_stale) {
+                            if (sbuf8) { vk_buffer_release(vk, sbuf8); sbuf8 = NULL; w->device_buffer2 = NULL; }
                             sbuf8 = vk_buffer_acquire(vk, (size_t)w->shape[0] * 4);
                             if (!sbuf8 || vk_upload(vk, sbuf8, w->scales, (size_t)w->shape[0] * 4) != LECNN_OK) return LECNN_ERR_BACKEND;
                             w->device_buffer2 = sbuf8;
@@ -482,6 +489,16 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                                 nd->pad_h, nd->pad_w, in->scales[0], nd->relu);
                             if (fs == LECNN_OK) break;
                             if (fs != LECNN_ERR_UNSUPPORTED) return fs;
+                        }
+                        if (eff_in_dt == LECNN_F32) { /* INT8 weights x FP32 activations: direct dequant kernel */
+                            lecnn_status ws = vk_dispatch_conv_int8w(vk, cinbuf, wbuf8, sbuf8, bbuf8, coutbuf,
+                                (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                                (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
+                                nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->relu,
+                                nd->groups ? nd->groups : 1,
+                                nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
+                            if (ws == LECNN_OK) break;
+                            if (ws != LECNN_ERR_UNSUPPORTED) return ws;
                         }
                         /* CPU fallback */
                         {

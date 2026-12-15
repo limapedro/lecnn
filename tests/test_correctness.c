@@ -1357,6 +1357,53 @@ int main(void) {
         if (sc2) lecnn_graph_destroy(sc2);
         if (sv2) lecnn_graph_destroy(sv2);
     }
+    /* 27f. INT8 weight-only conv (FP32 activations) CPU vs Vulkan */
+    {
+        lecnn_graph *qc8 = NULL, *qv8 = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 8, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 801; lecnn_tensor_fill_random(&g->slots[in], 0.3f, &sd);
+            g->input_slot = in;
+            uint32_t wi = lecnn_graph_add_weight(g, LECNN_I8, 4, (int64_t[]){16, 8, 3, 3});
+            uint32_t bi = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){16, 1, 1, 1});
+            { uint32_t s2 = 803; lecnn_tensor_fill_random(&g->slots[bi], 0.1f, &s2);
+              /* quantize a temp FP32 weight tensor properly via the API */
+              lecnn_tensor wf8; int64_t wsh[4] = {16, 8, 3, 3};
+              lecnn_tensor_create(&wf8, LECNN_F32, 4, wsh);
+              lecnn_tensor_fill_random(&wf8, 0.08f, &s2);
+              g->slots[wi].scales = (float*)malloc(16 * sizeof(float));
+              lecnn_quantize_int8_per_channel(wf8.data, 16 * 8 * 9, 16,
+                                              (int8_t*)g->slots[wi].data, g->slots[wi].scales);
+              lecnn_tensor_release(&wf8);
+              g->slots[wi].num_scales = 16; g->slots[wi].flags |= LECNN_TENSOR_HAS_SCALES; }
+            g->slots[wi].flags |= LECNN_TENSOR_WEIGHT;
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = wi; nd.bias = bi; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 1; nd.groups = 1; nd.relu = 1;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: INT8W Vulkan unavailable\n"); lecnn_graph_destroy(g); break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "INT8W conv CPU runs" : "INT8W conv Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) qc8 = g; else qv8 = g;
+        }
+        if (qc8 && qv8) {
+            double d = maxdiff(&qc8->slots[qc8->output_slot], &qv8->slots[qv8->output_slot]);
+            printf("  INT8W CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-4, "Vulkan INT8W conv matches CPU (<1e-4)");
+        }
+        if (qc8) lecnn_graph_destroy(qc8);
+        if (qv8) lecnn_graph_destroy(qv8);
+    }
     /* 28. GlobalAvgPool + format-v5 save/load round-trip of a zoo graph */
     {
         lecnn_graph *pc = NULL, *pv = NULL;

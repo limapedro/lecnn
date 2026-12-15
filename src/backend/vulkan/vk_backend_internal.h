@@ -51,7 +51,14 @@ lecnn_status vk_dispatch_conv_int4(vk_ctx* ctx, vk_buffer* in, vk_buffer* wpacke
                                    vk_buffer* scales, vk_buffer* bias, vk_buffer* out,
                                    uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
                                    uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
-                                   int32_t ph, int32_t pw, uint32_t relu);
+                                   int32_t ph, int32_t pw, uint32_t relu, uint32_t dil_h, uint32_t dil_w);
+/* INT8 weight-only conv: int8 weights dequantized in-shader, FP32 activations. */
+lecnn_status vk_dispatch_conv_int8w(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* scales,
+                                    vk_buffer* bias, vk_buffer* out,
+                                    uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
+                                    uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
+                                    int32_t ph, int32_t pw, uint32_t relu, uint32_t groups,
+                                    uint32_t dil_h, uint32_t dil_w);
 /* Cooperative-matrix FP16 GEMM: C[M,N](f32) = A[M,K](f16) * B[K,N](f16).
  * Requires M,N,K divisible by 16 and VK_KHR_cooperative_matrix. */
 lecnn_status vk_dispatch_gemm_coop_f16(vk_ctx* ctx, vk_buffer* A, vk_buffer* B, vk_buffer* C,
