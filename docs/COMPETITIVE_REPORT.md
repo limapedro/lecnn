@@ -18,7 +18,8 @@
 |---|---|---|---|---|
 | ResNet-18 224² | 3.9 ms GPU (2.5 ms best run) | 2.7 ms | 3.0 ms FP32 / 1.44 ms FP16 wall | 🟡 near parity FP32; NCNN FP16 ahead |
 | ResNet-18 pretrained INT8 PTQ | 2.6 ms GPU, cosine 0.9994, top-1 agrees | — (`_int_mm` crashes) | no INT4 | 🟢 moat working |
-| ESPCN training step 128² | 5.4 ms (FP32), 5.5 ms (FP16) | 1.7 ms median | n/a (no training) | 🔴 3× behind; was 91 ms before GPU backward |
+| ESPCN training step 128² | 3.8 ms (FP32), 5.5 ms (FP16) | 1.7 ms median | n/a (no training) | 🔴 2.2× behind; was 91 ms before GPU backward |
+| ESPCN training step 256² | 10.8 ms | 2.9 ms median | n/a | 🔴 3.7× behind (host syncs/downloads scale with activations) |
 | ConvNeXt-Tiny 224² | 23.1 ms | 12.4 ms | — | 🔴 1.9× behind |
 | MobileNetV3-S 224² | **2.3 ms** | 6.0 ms | — | 🟢 2.6× ahead |
 | EfficientNet-B0 224² | **8.1 ms** | 10.1 ms | — | 🟢 ahead |
