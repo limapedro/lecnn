@@ -96,54 +96,6 @@
   "match": true
  },
  {
-  "name": "mobilenet_v3_small",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 4.766520002158359,
-  "torch_sum": -7.166151630067408e-09,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 2.777,
-  "lecnn_gpu_ms": 1.727,
-  "lecnn_sum": -7.1661439e-09,
-  "sum_rel_err": 7.73006740808873e-15,
-  "match": true
- },
- {
-  "name": "efficientnet_b0",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 7.939520000945777,
-  "torch_sum": -1.881835913699986e-13,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 7.398,
-  "lecnn_gpu_ms": 5.833,
-  "lecnn_sum": -1.8818334e-13,
-  "sum_rel_err": 2.5136999859632455e-19,
-  "match": true
- },
- {
   "name": "vgg16_bn",
   "task": "classification",
   "input": [
@@ -165,30 +117,6 @@
   "lecnn_gpu_ms": 15.171,
   "lecnn_sum": 1.1149592,
   "sum_rel_err": 6.23070148449675e-07,
-  "match": true
- },
- {
-  "name": "densenet121",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 13.20057999691926,
-  "torch_sum": -6.804754467273597,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 26.046,
-  "lecnn_gpu_ms": 14.55,
-  "lecnn_sum": -6.8047563,
-  "sum_rel_err": 2.693302766972769e-07,
   "match": true
  },
  {
@@ -460,32 +388,6 @@
   "match": true
  },
  {
-  "name": "deeplabv3_resnet50",
-  "task": "segmentation",
-  "input": [
-   1,
-   3,
-   256,
-   256
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 398.9064800029155,
-  "torch_sum": 153418.48406934104,
-  "torch_shape": [
-   1,
-   21,
-   256,
-   256
-  ],
-  "lecnn_wall_ms": 46.874,
-  "lecnn_gpu_ms": 37.768,
-  "lecnn_sum": 153418.39,
-  "sum_rel_err": 6.131551983036809e-07,
-  "match": true
- },
- {
   "name": "lraspp_mobilenet_v3_large",
   "task": "segmentation",
   "input": [
@@ -691,6 +593,104 @@
   "lecnn_gpu_ms": 104.031,
   "lecnn_sum": -8724.2626,
   "sum_rel_err": 2.8022358457286933e-07,
+  "match": true
+ },
+ {
+  "name": "mobilenet_v3_small",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 4.914939997252077,
+  "torch_sum": -7.166151630067408e-09,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 2.424,
+  "lecnn_gpu_ms": 1.167,
+  "lecnn_sum": -7.1661439e-09,
+  "sum_rel_err": 7.73006740808873e-15,
+  "match": true
+ },
+ {
+  "name": "efficientnet_b0",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 7.486900000367314,
+  "torch_sum": -1.881835913699986e-13,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 5.657,
+  "lecnn_gpu_ms": 3.868,
+  "lecnn_sum": -1.8818334e-13,
+  "sum_rel_err": 2.5136999859632455e-19,
+  "match": true
+ },
+ {
+  "name": "densenet121",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 13.146840000990778,
+  "torch_sum": -6.804754467273597,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 24.209,
+  "lecnn_gpu_ms": 12.93,
+  "lecnn_sum": -6.8047563,
+  "sum_rel_err": 2.693302766972769e-07,
+  "match": true
+ },
+ {
+  "name": "deeplabv3_resnet50",
+  "task": "segmentation",
+  "input": [
+   1,
+   3,
+   256,
+   256
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 396.1245999962557,
+  "torch_sum": 153418.48406934104,
+  "torch_shape": [
+   1,
+   21,
+   256,
+   256
+  ],
+  "lecnn_wall_ms": 47.436,
+  "lecnn_gpu_ms": 37.95,
+  "lecnn_sum": 153418.39,
+  "sum_rel_err": 6.131551983036809e-07,
   "match": true
  }
 ]

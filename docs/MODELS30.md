@@ -75,11 +75,11 @@ Results land in `benchmarks/results_models30.json`.
 |---|---:|---:|---:|---|
 | alexnet | 2.432 | 5.407 | 4.753 | True |
 | convnext_tiny | 12.064 | 22.963 | 21.377 | True |
-| deeplabv3_resnet50 | 398.906 | 46.874 | 37.768 | True |
-| densenet121 | 13.201 | 26.046 | 14.550 | True |
+| deeplabv3_resnet50 | 396.125 | 47.436 | 37.950 | True |
+| densenet121 | 13.147 | 24.209 | 12.930 | True |
 | dncnn | 1.382 | 1.149 | 0.634 | True |
 | edsr_lite | 0.898 | 2.964 | 1.366 | True |
-| efficientnet_b0 | 7.940 | 7.398 | 5.833 | True |
+| efficientnet_b0 | 7.487 | 5.657 | 3.868 | True |
 | espcn_x4 | 0.487 | 2.076 | 0.385 | True |
 | esrgan_g | 19.958 | 60.075 | 57.997 | True |
 | fast_style | 41.297 | 189.585 | 104.031 | True |
@@ -88,7 +88,7 @@ Results land in `benchmarks/results_models30.json`.
 | lraspp_mobilenet_v3_large | 6.274 | 7.160 | 3.829 | True |
 | mnasnet0_5 | 5.270 | 2.720 | 1.720 | True |
 | mobilenet_v2 | 6.214 | 4.165 | 3.136 | True |
-| mobilenet_v3_small | 4.767 | 2.777 | 1.727 | True |
+| mobilenet_v3_small | 4.915 | 2.424 | 1.167 | True |
 | regnet_y_400mf | 8.293 | 5.121 | 3.919 | True |
 | resnet18 | 2.715 | 4.533 | 3.873 | True |
 | resnet50 | 5.872 | 13.169 | 12.272 | True |
