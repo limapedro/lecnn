@@ -19,11 +19,14 @@ static double now_ms() {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 6) { printf("usage: ncnn_bench <param> <bin> <W> <H> <iters> [fp16]\n"); return 2; }
+    if (argc < 6) { printf("usage: ncnn_bench <param> <bin> <W> <H> <iters> [fp16] [in_blob] [out_blob] [C]\n"); return 2; }
     const char* param = argv[1];
     const char* bin = argv[2];
     int W = atoi(argv[3]), H = atoi(argv[4]), iters = atoi(argv[5]);
     int fp16 = argc > 6 ? atoi(argv[6]) : 0;
+    const char* in_blob = argc > 7 ? argv[7] : "data";
+    const char* out_blob = argc > 8 ? argv[8] : "output";
+    int C = argc > 9 ? atoi(argv[9]) : 3;
 
     ncnn::Net net;
     ncnn::Option opt;
@@ -39,8 +42,8 @@ int main(int argc, char** argv) {
     if (net.load_param(param) != 0) { printf("load_param failed\n"); return 1; }
     if (net.load_model(bin) != 0) { printf("load_model failed\n"); return 1; }
 
-    ncnn::Mat in(W, H, 3);
-    for (int c = 0; c < 3; c++)
+    ncnn::Mat in(W, H, C);
+    for (int c = 0; c < C; c++)
         for (int y = 0; y < H; y++)
             for (int x = 0; x < W; x++)
                 in[c * H * W + y * W + x] = (x % 256) / 255.0f * 0.5f + (y % 256) / 255.0f * 0.25f + c * 0.05f;
@@ -51,8 +54,8 @@ int main(int argc, char** argv) {
         double t0 = now_ms();
         ncnn::Extractor ex = net.create_extractor();
         ex.set_light_mode(false);
-        if (ex.input("data", in) != 0) { printf("input failed\n"); return 1; }
-        if (ex.extract("output", out) != 0) { printf("extract failed\n"); return 1; }
+        if (ex.input(in_blob, in) != 0) { printf("input failed\n"); return 1; }
+        if (ex.extract(out_blob, out) != 0) { printf("extract failed\n"); return 1; }
         double t1 = now_ms();
         if (i >= 2) tot += t1 - t0;
     }
