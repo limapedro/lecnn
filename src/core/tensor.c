@@ -31,10 +31,12 @@ lecnn_status lecnn_tensor_create(lecnn_tensor* t, lecnn_dtype dtype,
 lecnn_status lecnn_tensor_resize(lecnn_tensor* t, int32_t dims, const int64_t* shape) {
     if (!t || !dims_valid(dims, shape)) return LECNN_ERR_INVALID_ARGUMENT;
     if (t->data && t->dims == dims && memcmp(t->shape, shape, (size_t)dims * sizeof(int64_t)) == 0) return LECNN_OK;
+    int64_t tmp[LECNN_MAX_DIMS]; /* snapshot: shape may alias t->shape (in-place ops) */
+    for (int32_t i = 0; i < dims; i++) tmp[i] = shape[i];
     free(t->data); t->data = NULL;
     for (int32_t i = 0; i < LECNN_MAX_DIMS; i++) { t->shape[i] = 0; t->strides[i] = 0; }
     t->dims = dims;
-    for (int32_t i = 0; i < dims; i++) t->shape[i] = shape[i];
+    for (int32_t i = 0; i < dims; i++) t->shape[i] = tmp[i];
     lecnn_tensor_recompute_strides(t);
     int64_t n = lecnn_tensor_numel(t);
     t->size_bytes = (size_t)n * lecnn_dtype_size(t->dtype);
@@ -43,10 +45,12 @@ lecnn_status lecnn_tensor_resize(lecnn_tensor* t, int32_t dims, const int64_t* s
 }
 lecnn_status lecnn_tensor_resize_nodata(lecnn_tensor* t, int32_t dims, const int64_t* shape) {
     if (!t || !dims_valid(dims, shape)) return LECNN_ERR_INVALID_ARGUMENT;
+    int64_t tmp[LECNN_MAX_DIMS]; /* snapshot: shape may alias t->shape (in-place ops) */
+    for (int32_t i = 0; i < dims; i++) tmp[i] = shape[i];
     free(t->data); t->data = NULL;
     for (int32_t i = 0; i < LECNN_MAX_DIMS; i++) { t->shape[i] = 0; t->strides[i] = 0; }
     t->dims = dims;
-    for (int32_t i = 0; i < dims; i++) t->shape[i] = shape[i];
+    for (int32_t i = 0; i < dims; i++) t->shape[i] = tmp[i];
     lecnn_tensor_recompute_strides(t);
     int64_t n = lecnn_tensor_numel(t);
     t->size_bytes = (t->dtype == LECNN_I4 || t->dtype == LECNN_FP4)

@@ -199,6 +199,13 @@ def convert(onnx_path, out_path):
 
     nodes = []          # node dicts (packed at write time so folding can patch)
     conv_map = {}       # output slot -> dict(w=slot, b=slot|None, node=dict, cout)
+    # fanout of every tensor name (for safe in-place slot reuse / epilogue folding)
+    uses = {}
+    for _n in graph.node:
+        for _nm in _n.input:
+            if _nm:
+                uses[_nm] = uses.get(_nm, 0) + 1
+    relu_alias = {}     # relu output name -> conv output slot (folded into conv epilogue)
     nhwc_mode = False   # inside a Transpose(0,2,3,1)..Transpose(0,3,1,2) LN/MLP region:
                         # tensors are NHWC in ONNX but stay NCHW in LeCNN (LN_CH + 1x1 convs
                         # are layout-equivariant), so the closing transpose is an alias.
@@ -392,6 +399,13 @@ def convert(onnx_path, out_path):
                       kernel_h=int(dil[0]), kernel_w=int(dil[1]),  # CONV2D: kernel_* = dilation
                       groups=int(attrs.get("group", 1)))
             conv_map[out_slot] = dict(w=w, b=b, node=nd, cout=cout)
+            # Fold a following single-use Relu into the conv epilogue (relu flag).
+            if uses.get(out_name, 0) == 1 and i < len(onnx_nodes):
+                nxt = onnx_nodes[i]
+                if nxt.op_type == "Relu" and list(nxt.input) == [out_name]:
+                    nd["relu"] = 1
+                    relu_alias[nxt.output[0]] = out_slot
+                    conv_map.pop(out_slot, None)  # BN after a folded relu must not fold into conv
         elif op == "BatchNormalization":
             if int(attrs.get("training_mode", 0)) != 0:
                 raise ValueError("training-mode BatchNorm not supported")
@@ -428,6 +442,20 @@ def convert(onnx_path, out_path):
                    "Tanh": OP_TANH, "HardSwish": OP_HARDSWISH, "Erf": OP_ERF,
                    "Softplus": OP_SOFTPLUS,
                    "GlobalAveragePool": OP_GLOBAL_AVGPOOL}
+            if op == "Relu" and out_name in relu_alias:
+                name_to_slot[out_name] = relu_alias[out_name]
+                continue
+            # In-place slot reuse for single-use elementwise activations:
+            # output slot == input slot (executor runs these in-place), saving
+            # an allocation and a buffer round-trip per activation.
+            if op in ("Relu", "LeakyRelu", "Sigmoid", "Tanh", "HardSwish", "Erf", "Softplus") \
+                    and uses.get(node.input[0], 0) == 1 \
+                    and not (slots[slot_of(node.input[0])]["flags"] & WEIGHT):
+                ins = slot_of(node.input[0])
+                conv_map.pop(ins, None)
+                emit(lut[op], [ins], ins, **({"alpha": float(attrs.get("alpha", 0.01))} if op == "LeakyRelu" else {}))
+                name_to_slot[out_name] = ins
+                continue
             out_slot = new_out(out_name)
             kw = {}
             if op == "LeakyRelu":

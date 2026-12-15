@@ -276,7 +276,11 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     ? (size_t)((on + 1) / 2) : (size_t)on * lecnn_dtype_size(out->dtype);
             }
             vk_buffer* outbuf = (vk_buffer*)out->device_buffer;
-            int in_place = (nd->op == LECNN_OP_RELU || nd->op == LECNN_OP_LEAKY_RELU || nd->op == LECNN_OP_CLAMP);
+            int in_place = (nd->op == LECNN_OP_RELU || nd->op == LECNN_OP_LEAKY_RELU || nd->op == LECNN_OP_CLAMP ||
+                            nd->op == LECNN_OP_SIGMOID || nd->op == LECNN_OP_SILU || nd->op == LECNN_OP_GELU ||
+                            nd->op == LECNN_OP_MISH || nd->op == LECNN_OP_TANH || nd->op == LECNN_OP_HARDSWISH ||
+                            nd->op == LECNN_OP_ERF || nd->op == LECNN_OP_SOFTPLUS || nd->op == LECNN_OP_SOFTMAX_CH ||
+                            nd->op == LECNN_OP_CHANNEL_AFFINE || nd->op == LECNN_OP_LAYERNORM_CH);
             if (in_place && in == out) outbuf = (vk_buffer*)in->device_buffer;
             else {
                 if (outbuf && ((vk_buffer*)outbuf)->size < out->size_bytes) { vk_buffer_release(vk, (vk_buffer*)outbuf); outbuf = NULL; }

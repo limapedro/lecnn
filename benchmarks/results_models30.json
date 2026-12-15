@@ -1,29 +1,5 @@
 [
  {
-  "name": "resnet50",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 6.30774000310339,
-  "torch_sum": 552.9138828144642,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 17.662,
-  "lecnn_gpu_ms": 16.914,
-  "lecnn_sum": 552.91427,
-  "sum_rel_err": 7.002637261656854e-07,
-  "match": true
- },
- {
   "name": "wide_resnet50_2",
   "task": "classification",
   "input": [
@@ -45,54 +21,6 @@
   "lecnn_gpu_ms": 36.895,
   "lecnn_sum": 39.852868,
   "sum_rel_err": 1.150916464937752e-05,
-  "match": true
- },
- {
-  "name": "mobilenet_v2",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 5.698220001067966,
-  "torch_sum": 2.522805227288087e-08,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 4.44,
-  "lecnn_gpu_ms": 3.499,
-  "lecnn_sum": 2.5228055e-08,
-  "sum_rel_err": 2.727119128823762e-15,
-  "match": true
- },
- {
-  "name": "vgg16_bn",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 6.680680002318695,
-  "torch_sum": 1.1149585053026385,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 27.285,
-  "lecnn_gpu_ms": 26.196,
-  "lecnn_sum": 1.1149559,
-  "sum_rel_err": 2.3366812541665377e-06,
   "match": true
  },
  {
@@ -348,30 +276,6 @@
   "match": true
  },
  {
-  "name": "densenet121",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 14.462619996629655,
-  "torch_sum": -6.804754467273597,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 53.849,
-  "lecnn_gpu_ms": 40.885,
-  "lecnn_sum": -6.8047655,
-  "sum_rel_err": 1.6213261560913784e-06,
-  "match": true
- },
- {
   "name": "mnasnet0_5",
   "task": "classification",
   "input": [
@@ -498,30 +402,6 @@
   "match": true
  },
  {
-  "name": "convnext_tiny",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 12.413399998331442,
-  "torch_sum": 27.28157792123966,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 27.876,
-  "lecnn_gpu_ms": 23.139,
-  "lecnn_sum": 27.281554,
-  "sum_rel_err": 8.768275694459271e-07,
-  "match": true
- },
- {
   "name": "unet_small",
   "task": "segmentation",
   "input": [
@@ -545,78 +425,6 @@
   "lecnn_gpu_ms": 5.515,
   "lecnn_sum": -8927.4089,
   "sum_rel_err": 6.921936922204577e-09,
-  "match": true
- },
- {
-  "name": "resnet18",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 2.656839997507632,
-  "torch_sum": 35.96682206611149,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 6.266,
-  "lecnn_gpu_ms": 5.589,
-  "lecnn_sum": 35.96683,
-  "sum_rel_err": 2.2058908893642716e-07,
-  "match": true
- },
- {
-  "name": "mobilenet_v3_small",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 5.404140002792701,
-  "torch_sum": -7.166151630067408e-09,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 2.95,
-  "lecnn_gpu_ms": 1.774,
-  "lecnn_sum": -7.1661439e-09,
-  "sum_rel_err": 7.73006740808873e-15,
-  "match": true
- },
- {
-  "name": "efficientnet_b0",
-  "task": "classification",
-  "input": [
-   1,
-   3,
-   224,
-   224
-  ],
-  "export": "ok",
-  "convert": "ok",
-  "status": "ok",
-  "torch_ms": 7.625619997270405,
-  "torch_sum": -1.881835913699986e-13,
-  "torch_shape": [
-   1,
-   1000
-  ],
-  "lecnn_wall_ms": 7.544,
-  "lecnn_gpu_ms": 5.829,
-  "lecnn_sum": -1.8818334e-13,
-  "sum_rel_err": 2.5136999859632455e-19,
   "match": true
  },
  {
@@ -644,5 +452,245 @@
   "lecnn_sum": 153418.42,
   "sum_rel_err": 4.176116157893559e-07,
   "match": true
+ },
+ {
+  "name": "mobilenet_v2",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 5.6793599971570075,
+  "torch_sum": 2.522805227288087e-08,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 4.102,
+  "lecnn_gpu_ms": 3.147,
+  "lecnn_sum": 2.5228053e-08,
+  "sum_rel_err": 7.271191281862195e-16,
+  "match": true
+ },
+ {
+  "name": "resnet18",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 2.2040000010747463,
+  "torch_sum": 35.96682206611149,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 6.338,
+  "lecnn_gpu_ms": 5.463,
+  "lecnn_sum": 35.96683,
+  "sum_rel_err": 2.2058908893642716e-07,
+  "match": true
+ },
+ {
+  "name": "resnet50",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 6.068699999013916,
+  "torch_sum": 552.9138828144642,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 16.463,
+  "lecnn_gpu_ms": 15.441,
+  "lecnn_sum": 552.91417,
+  "sum_rel_err": 5.194037349752418e-07,
+  "match": true
+ },
+ {
+  "name": "mobilenet_v3_small",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 4.779179999604821,
+  "torch_sum": -7.166151630067408e-09,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 2.761,
+  "lecnn_gpu_ms": 1.726,
+  "lecnn_sum": -7.1661439e-09,
+  "sum_rel_err": 7.73006740808873e-15,
+  "match": true
+ },
+ {
+  "name": "efficientnet_b0",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 7.642900000791997,
+  "torch_sum": -1.881835913699986e-13,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 7.594,
+  "lecnn_gpu_ms": 5.852,
+  "lecnn_sum": -1.8818334e-13,
+  "sum_rel_err": 2.5136999859632455e-19,
+  "match": true
+ },
+ {
+  "name": "vgg16_bn",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 5.835780000779778,
+  "torch_sum": 1.1149585053026385,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 23.413,
+  "lecnn_gpu_ms": 22.652,
+  "lecnn_sum": 1.1149559,
+  "sum_rel_err": 2.3366812541665377e-06,
+  "match": true
+ },
+ {
+  "name": "densenet121",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 12.919020000845194,
+  "torch_sum": -6.804754467273597,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 37.196,
+  "lecnn_gpu_ms": 23.141,
+  "lecnn_sum": -6.804759,
+  "sum_rel_err": 6.661116760208334e-07,
+  "match": true
+ },
+ {
+  "name": "convnext_tiny",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 12.000240001361817,
+  "torch_sum": 27.28157792123966,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 23.064,
+  "lecnn_gpu_ms": 21.342,
+  "lecnn_sum": 27.281554,
+  "sum_rel_err": 8.768275694459271e-07,
+  "match": true
+ },
+ {
+  "name": "ssdlite320_mobilenet_v3_large",
+  "task": "detection",
+  "input": [
+   1,
+   3,
+   320,
+   320
+  ],
+  "export": "ok",
+  "status": "convert failed: ValueError: unsupported op 'ReduceMax'"
+ },
+ {
+  "name": "fasterrcnn_mobilenet_v3_large_320_fpn",
+  "task": "detection",
+  "input": [
+   1,
+   3,
+   320,
+   320
+  ],
+  "export": "ok",
+  "status": "convert failed: ValueError: unsupported op 'ReduceMin'"
+ },
+ {
+  "name": "fcos_resnet50_fpn",
+  "task": "detection",
+  "input": [
+   1,
+   3,
+   320,
+   320
+  ],
+  "export": "ok",
+  "status": "convert failed: ValueError: unsupported op 'ReduceMin'"
+ },
+ {
+  "name": "retinanet_resnet50_fpn_v2",
+  "task": "detection",
+  "input": [
+   1,
+   3,
+   320,
+   320
+  ],
+  "export": "ok",
+  "status": "convert failed: ValueError: unsupported op 'ReduceMin'"
  }
 ]
