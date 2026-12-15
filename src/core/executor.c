@@ -202,6 +202,15 @@ static void f32_write_to_tensor(const float* src, lecnn_tensor* dst) {
     if (dst->dtype == LECNN_F16) {
         uint16_t* h = (uint16_t*)dst->data;
         for (int64_t i = 0; i < n; i++) h[i] = lecnn_float_to_half(src[i]);
+    } else if (dst->dtype == LECNN_I8) {
+        float scale = (dst->scales && dst->num_scales > 0) ? dst->scales[0] : 1.0f;
+        int8_t* q = (int8_t*)dst->data;
+        for (int64_t i = 0; i < n; i++) {
+            float v = src[i] / scale;
+            long iv = lrintf(v);
+            if (iv < -128) iv = -128; else if (iv > 127) iv = 127;
+            q[i] = (int8_t)iv;
+        }
     } else if (dst->data) memcpy(dst->data, src, (size_t)n * 4);
 }
 
@@ -331,7 +340,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         if (!scratch_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scratch_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
                         cinbuf = scratch_in; eff_in_dt = LECNN_F32;
                     }
-                    if (out->dtype == LECNN_F16) { /* kernels produce F32; convert back after switch */
+                    if (out->dtype == LECNN_F16 || out->dtype == LECNN_I8) { /* kernels produce F32; convert back after switch */
                         scratch_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
                         if (!scratch_out) return LECNN_ERR_BACKEND;
                         coutbuf = scratch_out; need_out_convert = 1;
@@ -573,6 +582,23 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     break;
                 }
                 case LECNN_OP_RELU: case LECNN_OP_LEAKY_RELU: case LECNN_OP_CLAMP: {
+                    if (in->dtype == LECNN_I8 || out->dtype == LECNN_I8) {
+                        /* FP32 kernels: dequantize -> act -> requantize */
+                        vk_buffer* scr = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
+                        float isc = (in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                        float osc = (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f;
+                        if (!scr || vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr, (uint64_t)lecnn_tensor_numel(in), isc) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        lecnn_status ds = nd->op == LECNN_OP_CLAMP
+                            ? vk_dispatch_clamp(vk, scr, (uint64_t)lecnn_tensor_numel(out), nd->alpha, nd->beta)
+                            : vk_dispatch_relu(vk, scr, (uint64_t)lecnn_tensor_numel(out), nd->op == LECNN_OP_LEAKY_RELU ? nd->alpha : 0.0f);
+                        if (ds == LECNN_OK && out->dtype == LECNN_I8)
+                            ds = vk_dispatch_convert_f32_to_i8(vk, scr, outbuf, (uint64_t)lecnn_tensor_numel(out), osc);
+                        else if (ds == LECNN_OK && out->dtype == LECNN_F32)
+                            ds = vk_copy_device(vk, outbuf, scr, (size_t)lecnn_tensor_numel(out) * 4);
+                        vk_buffer_release(vk, scr);
+                        if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
+                        break;
+                    }
                     /* out slot may be distinct: device-to-device copy (batch-safe) */
                     if (in != out) {
                         if (vk_copy_device(vk, outbuf, inbuf2, in->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -587,6 +613,30 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                 }
                 case LECNN_OP_PIXELSHUFFLE: {
                     uint32_t r = nd->upscale;
+                    if (in->dtype == LECNN_I8 || out->dtype == LECNN_I8) {
+                        vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
+                        vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
+                        if (in->dtype == LECNN_I8) {
+                            scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
+                            float isc = (in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                            if (!scr_in || vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in), isc) != LECNN_OK) return LECNN_ERR_BACKEND;
+                            srcb = scr_in;
+                        }
+                        if (out->dtype == LECNN_I8) {
+                            scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
+                            if (!scr_out) return LECNN_ERR_BACKEND;
+                            dstb = scr_out;
+                        }
+                        lecnn_status ds = vk_dispatch_pixelshuffle(vk, srcb, dstb, (uint32_t)in->shape[0], (uint32_t)in->shape[1],
+                            (uint32_t)in->shape[2], (uint32_t)in->shape[3], r, (uint32_t)out->shape[1]);
+                        if (ds == LECNN_OK && scr_out)
+                            ds = vk_dispatch_convert_f32_to_i8(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out),
+                                                               (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f);
+                        if (scr_in) vk_buffer_release(vk, scr_in);
+                        if (scr_out) vk_buffer_release(vk, scr_out);
+                        if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
+                        break;
+                    }
                     if (vk_dispatch_pixelshuffle(vk, inbuf2, outbuf, (uint32_t)in->shape[0], (uint32_t)in->shape[1],
                         (uint32_t)in->shape[2], (uint32_t)in->shape[3], r, (uint32_t)out->shape[1]) != LECNN_OK) return LECNN_ERR_BACKEND;
                     break;
@@ -603,17 +653,19 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     /* F16 activations: kernels are FP32; conv-style scratch converts */
                     vk_buffer* scr_in = NULL; vk_buffer* scr_b = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* abuf = inbuf2; vk_buffer* dstb = outbuf;
-                    if (in->dtype == LECNN_F16) {
+                    if (in->dtype == LECNN_F16 || in->dtype == LECNN_I8) {
                         scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
-                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        float isc = (in->dtype == LECNN_I8 && in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                        if (!scr_in || (in->dtype == LECNN_I8 ? vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in), isc) : vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in))) != LECNN_OK) return LECNN_ERR_BACKEND;
                         abuf = scr_in;
                     }
-                    if (bt->dtype == LECNN_F16) {
+                    if (bt->dtype == LECNN_F16 || bt->dtype == LECNN_I8) {
                         scr_b = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(bt) * 4);
-                        if (!scr_b || vk_dispatch_convert_f16_to_f32(vk, bbuf, scr_b, (uint64_t)lecnn_tensor_numel(bt)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        float bsc = (bt->dtype == LECNN_I8 && bt->scales && bt->num_scales > 0) ? bt->scales[0] : 1.0f;
+                        if (!scr_b || (bt->dtype == LECNN_I8 ? vk_dispatch_convert_i8_to_f32(vk, bbuf, scr_b, (uint64_t)lecnn_tensor_numel(bt), bsc) : vk_dispatch_convert_f16_to_f32(vk, bbuf, scr_b, (uint64_t)lecnn_tensor_numel(bt))) != LECNN_OK) return LECNN_ERR_BACKEND;
                         bbuf = scr_b;
                     }
-                    if (out->dtype == LECNN_F16) {
+                    if (out->dtype == LECNN_F16 || out->dtype == LECNN_I8) {
                         scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
@@ -631,7 +683,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         ds = vk_dispatch_binary_bcast(vk, abuf, bbuf, dstb, bmode,
                             in->shape, in->dims, bt->shape, bt->dims, out->shape, out->dims);
                     }
-                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds == LECNN_OK && scr_out) ds = out->dtype == LECNN_I8 ? vk_dispatch_convert_f32_to_i8(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out), (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f) : vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_b) vk_buffer_release(vk, scr_b);
                     if (scr_out) vk_buffer_release(vk, scr_out);
@@ -659,18 +711,19 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     uint32_t mode = nd->op == LECNN_OP_HARDSWISH ? 5 : (nd->op == LECNN_OP_ERF ? 6 : (nd->op == LECNN_OP_SOFTPLUS ? 7 : mode_of[nd->op]));
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
-                    if (in->dtype == LECNN_F16) {
+                    if (in->dtype == LECNN_F16 || in->dtype == LECNN_I8) {
                         scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
-                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        float isc = (in->dtype == LECNN_I8 && in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                        if (!scr_in || (in->dtype == LECNN_I8 ? vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in), isc) : vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in))) != LECNN_OK) return LECNN_ERR_BACKEND;
                         srcb = scr_in;
                     }
-                    if (out->dtype == LECNN_F16) {
+                    if (out->dtype == LECNN_F16 || out->dtype == LECNN_I8) {
                         scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
                     }
                     lecnn_status ds = vk_dispatch_act(vk, srcb, dstb, (uint64_t)lecnn_tensor_numel(in), mode);
-                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds == LECNN_OK && scr_out) ds = out->dtype == LECNN_I8 ? vk_dispatch_convert_f32_to_i8(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out), (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f) : vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_out) vk_buffer_release(vk, scr_out);
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -679,12 +732,13 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                 case LECNN_OP_MAXPOOL2D: case LECNN_OP_AVGPOOL2D: case LECNN_OP_GLOBAL_AVGPOOL: {
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
-                    if (in->dtype == LECNN_F16) {
+                    if (in->dtype == LECNN_F16 || in->dtype == LECNN_I8) {
                         scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
-                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        float isc = (in->dtype == LECNN_I8 && in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                        if (!scr_in || (in->dtype == LECNN_I8 ? vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in), isc) : vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in))) != LECNN_OK) return LECNN_ERR_BACKEND;
                         srcb = scr_in;
                     }
-                    if (out->dtype == LECNN_F16) {
+                    if (out->dtype == LECNN_F16 || out->dtype == LECNN_I8) {
                         scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
@@ -703,7 +757,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
                             (uint32_t)out->shape[2], (uint32_t)out->shape[3],
                             kh, kw, sh, sw, ph, pw, (uint32_t)in->shape[0], mode);
-                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds == LECNN_OK && scr_out) ds = out->dtype == LECNN_I8 ? vk_dispatch_convert_f32_to_i8(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out), (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f) : vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_out) vk_buffer_release(vk, scr_out);
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -712,19 +766,20 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                 case LECNN_OP_SOFTMAX_CH: {
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
-                    if (in->dtype == LECNN_F16) {
+                    if (in->dtype == LECNN_F16 || in->dtype == LECNN_I8) {
                         scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
-                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        float isc = (in->dtype == LECNN_I8 && in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                        if (!scr_in || (in->dtype == LECNN_I8 ? vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in), isc) : vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in))) != LECNN_OK) return LECNN_ERR_BACKEND;
                         srcb = scr_in;
                     }
-                    if (out->dtype == LECNN_F16) {
+                    if (out->dtype == LECNN_F16 || out->dtype == LECNN_I8) {
                         scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
                     }
                     lecnn_status ds = vk_dispatch_softmax_ch(vk, srcb, dstb, (uint32_t)in->shape[1],
                         (uint32_t)(in->shape[2] * in->shape[3]), (uint32_t)in->shape[0]);
-                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds == LECNN_OK && scr_out) ds = out->dtype == LECNN_I8 ? vk_dispatch_convert_f32_to_i8(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out), (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f) : vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_out) vk_buffer_release(vk, scr_out);
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -737,19 +792,20 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     if (!sbuf || !shbuf) return LECNN_ERR_BACKEND;
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
-                    if (in->dtype == LECNN_F16) {
+                    if (in->dtype == LECNN_F16 || in->dtype == LECNN_I8) {
                         scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
-                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        float isc = (in->dtype == LECNN_I8 && in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                        if (!scr_in || (in->dtype == LECNN_I8 ? vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in), isc) : vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in))) != LECNN_OK) return LECNN_ERR_BACKEND;
                         srcb = scr_in;
                     }
-                    if (out->dtype == LECNN_F16) {
+                    if (out->dtype == LECNN_F16 || out->dtype == LECNN_I8) {
                         scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
                     }
                     lecnn_status ds = vk_dispatch_channel_affine(vk, srcb, sbuf, shbuf, dstb,
                         (uint64_t)lecnn_tensor_numel(in), (uint32_t)in->shape[1], (uint32_t)(in->shape[2] * in->shape[3]));
-                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds == LECNN_OK && scr_out) ds = out->dtype == LECNN_I8 ? vk_dispatch_convert_f32_to_i8(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out), (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f) : vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_out) vk_buffer_release(vk, scr_out);
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -762,12 +818,13 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     if (!gbuf || !bbuf) return LECNN_ERR_BACKEND;
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
-                    if (in->dtype == LECNN_F16) {
+                    if (in->dtype == LECNN_F16 || in->dtype == LECNN_I8) {
                         scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
-                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        float isc = (in->dtype == LECNN_I8 && in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                        if (!scr_in || (in->dtype == LECNN_I8 ? vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in), isc) : vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in))) != LECNN_OK) return LECNN_ERR_BACKEND;
                         srcb = scr_in;
                     }
-                    if (out->dtype == LECNN_F16) {
+                    if (out->dtype == LECNN_F16 || out->dtype == LECNN_I8) {
                         scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
@@ -775,7 +832,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     lecnn_status ds = vk_dispatch_layernorm_ch(vk, srcb, gbuf, bbuf, dstb,
                         (uint64_t)lecnn_tensor_numel(in), (uint32_t)in->shape[1],
                         (uint32_t)(in->shape[2] * in->shape[3]), nd->alpha);
-                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds == LECNN_OK && scr_out) ds = out->dtype == LECNN_I8 ? vk_dispatch_convert_f32_to_i8(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out), (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f) : vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_out) vk_buffer_release(vk, scr_out);
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -784,12 +841,13 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                 case LECNN_OP_RESIZE: {
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
-                    if (in->dtype == LECNN_F16) {
+                    if (in->dtype == LECNN_F16 || in->dtype == LECNN_I8) {
                         scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
-                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        float isc = (in->dtype == LECNN_I8 && in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                        if (!scr_in || (in->dtype == LECNN_I8 ? vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in), isc) : vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in))) != LECNN_OK) return LECNN_ERR_BACKEND;
                         srcb = scr_in;
                     }
-                    if (out->dtype == LECNN_F16) {
+                    if (out->dtype == LECNN_F16 || out->dtype == LECNN_I8) {
                         scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
@@ -797,7 +855,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     lecnn_status ds = vk_dispatch_resize(vk, srcb, dstb,
                         (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
                         (uint32_t)out->shape[2], (uint32_t)out->shape[3], (uint32_t)in->shape[0], nd->upscale);
-                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds == LECNN_OK && scr_out) ds = out->dtype == LECNN_I8 ? vk_dispatch_convert_f32_to_i8(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out), (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f) : vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_out) vk_buffer_release(vk, scr_out);
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -844,19 +902,20 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     if (!wbuf) return LECNN_ERR_BACKEND;
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
-                    if (in->dtype == LECNN_F16) {
+                    if (in->dtype == LECNN_F16 || in->dtype == LECNN_I8) {
                         scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
-                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        float isc = (in->dtype == LECNN_I8 && in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                        if (!scr_in || (in->dtype == LECNN_I8 ? vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in), isc) : vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in))) != LECNN_OK) return LECNN_ERR_BACKEND;
                         srcb = scr_in;
                     }
-                    if (out->dtype == LECNN_F16) {
+                    if (out->dtype == LECNN_F16 || out->dtype == LECNN_I8) {
                         scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
                     }
                     lecnn_status ds = vk_dispatch_linear(vk, srcb, wbuf, bbuf, dstb,
                         (uint32_t)in->shape[0], (uint32_t)w->shape[0], (uint32_t)in->shape[1]);
-                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds == LECNN_OK && scr_out) ds = out->dtype == LECNN_I8 ? vk_dispatch_convert_f32_to_i8(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out), (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f) : vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_out) vk_buffer_release(vk, scr_out);
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -867,18 +926,19 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     uint32_t idim[4] = { (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3] };
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
-                    if (in->dtype == LECNN_F16) {
+                    if (in->dtype == LECNN_F16 || in->dtype == LECNN_I8) {
                         scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
-                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        float isc = (in->dtype == LECNN_I8 && in->scales && in->num_scales > 0) ? in->scales[0] : 1.0f;
+                        if (!scr_in || (in->dtype == LECNN_I8 ? vk_dispatch_convert_i8_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in), isc) : vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in))) != LECNN_OK) return LECNN_ERR_BACKEND;
                         srcb = scr_in;
                     }
-                    if (out->dtype == LECNN_F16) {
+                    if (out->dtype == LECNN_F16 || out->dtype == LECNN_I8) {
                         scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
                     }
                     lecnn_status ds = vk_dispatch_transpose(vk, srcb, dstb, (uint64_t)lecnn_tensor_numel(in), idim, perm);
-                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (ds == LECNN_OK && scr_out) ds = out->dtype == LECNN_I8 ? vk_dispatch_convert_f32_to_i8(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out), (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f) : vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_out) vk_buffer_release(vk, scr_out);
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
@@ -887,7 +947,11 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
             }
             if (prof) { double dtn = now_ms() - node_t0; if (dtn > 20.0) fprintf(stderr, "[prof] node %u op=%d took %.1f ms\n", i, (int)nd->op, dtn); }
             if (need_out_convert && scratch_out) {
-                if (vk_dispatch_convert_f32_to_f16(vk, scratch_out, outbuf, (uint64_t)lecnn_tensor_numel(out)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                lecnn_status cst = out->dtype == LECNN_I8
+                    ? vk_dispatch_convert_f32_to_i8(vk, scratch_out, outbuf, (uint64_t)lecnn_tensor_numel(out),
+                                                    (out->scales && out->num_scales > 0) ? out->scales[0] : 1.0f)
+                    : vk_dispatch_convert_f32_to_f16(vk, scratch_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                if (cst != LECNN_OK) return LECNN_ERR_BACKEND;
             }
             if (scratch_in) vk_buffer_release(vk, scratch_in);
             if (scratch_out) vk_buffer_release(vk, scratch_out);
@@ -961,10 +1025,35 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
         lecnn_tensor* in = &graph->slots[nd->inputs[0]];
         lecnn_tensor* out = &graph->slots[nd->output];
         lecnn_status st = LECNN_OK;
+        /* Generic dtype conversion for non-conv ops (quantized/FP16 tensors go
+           through F32 temps; CPU ops are FP32-only). */
+        lecnn_tensor fin, fout, b2t;
+        memset(&fin, 0, sizeof(fin)); memset(&fout, 0, sizeof(fout)); memset(&b2t, 0, sizeof(b2t));
+        const lecnn_tensor* bt2 = nd->input_count > 1 ? &graph->slots[nd->inputs[1]] : NULL;
+        lecnn_tensor* real_out = out;
+        int converted = 0;
+        if (nd->op != LECNN_OP_CONV2D && nd->op != LECNN_OP_CONCAT && (in->dtype != LECNN_F32 || out->dtype != LECNN_F32 ||
+            (bt2 && bt2->dtype != LECNN_F32))) {
+            converted = 1;
+            if (in->dtype != LECNN_F32) { st = tensor_to_f32(in, &fin); if (!st) in = &fin; }
+            if (bt2 && bt2->dtype != LECNN_F32 && nd->op != LECNN_OP_CONCAT) {
+                st = tensor_to_f32(bt2, &b2t);
+                if (!st) bt2 = &b2t;
+            }
+            if (!st && out->dtype != LECNN_F32) {
+                out = &fout;
+                if (nd->op == LECNN_OP_RESIZE || nd->op == LECNN_OP_RESHAPE)
+                    st = lecnn_tensor_resize(&fout, real_out->dims, real_out->shape);
+            }
+            if (st != LECNN_OK) { ctx->last_execute_ms = now_ms() - t0; return st; }
+        }
         switch (nd->op) {
             case LECNN_OP_CONV2D: {
                 const lecnn_tensor* w = &graph->slots[nd->weight];
                 const lecnn_tensor* b = nd->bias != UINT32_MAX ? &graph->slots[nd->bias] : NULL;
+                /* CPU conv writes FP32: route through a temp when out slot is quantized */
+                lecnn_tensor fot; memset(&fot, 0, sizeof(fot));
+                lecnn_tensor* conv_out = (out->dtype == LECNN_F32) ? out : &fot;
                 if (w->dtype == LECNN_F16 || in->dtype == LECNN_F16) { /* FP16 oracle: dequantize, conv, requantize out */
                     lecnn_tensor fin, fw, fo;
                     memset(&fin, 0, sizeof(fin)); memset(&fw, 0, sizeof(fw)); memset(&fo, 0, sizeof(fo));
@@ -972,13 +1061,8 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     if (!st) st = tensor_to_f32(w, &fw);
                     if (!st) st = lecnn_cpu_conv2d_dil(&fin, &fw, b, &fo, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
                     if (!st) {
-                        if (out->dtype == LECNN_F16) {
-                            st = lecnn_tensor_resize(out, fo.dims, fo.shape);
-                            if (!st) f32_write_to_tensor(fo.data, out);
-                        } else {
-                            st = lecnn_tensor_resize(out, fo.dims, fo.shape);
-                            if (!st && out->data) memcpy(out->data, fo.data, (size_t)lecnn_tensor_numel(&fo) * 4);
-                        }
+                        st = lecnn_tensor_resize(conv_out, fo.dims, fo.shape);
+                        if (!st) f32_write_to_tensor(fo.data, conv_out);
                     }
                     lecnn_tensor_release(&fin); lecnn_tensor_release(&fw); lecnn_tensor_release(&fo);
                 } else if (w->dtype == LECNN_I4) { /* dequantize weights (+I8 acts), then reference conv */
@@ -992,7 +1076,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         if (!st) {
                             lecnn_dequantize_int4_per_channel((const uint8_t*)w->data, lecnn_tensor_numel(w),
                                                               (uint32_t)w->shape[0], w->scales, dw.data);
-                            st = lecnn_cpu_conv2d_dil(cin, &dw, b, out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
+                            st = lecnn_cpu_conv2d_dil(cin, &dw, b, conv_out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
                         }
                     }
                     free(dw.data); free(fin.data);
@@ -1007,12 +1091,16 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         if (!st) {
                             lecnn_dequantize_int8_per_channel((const int8_t*)w->data, lecnn_tensor_numel(w),
                                                               (uint32_t)w->shape[0], w->scales, dw.data);
-                            st = lecnn_cpu_conv2d_dil(cin, &dw, b, out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
+                            st = lecnn_cpu_conv2d_dil(cin, &dw, b, conv_out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
                         }
                     }
                     free(dw.data); free(fin.data);
                 } else {
-                    st = lecnn_cpu_conv2d_dil(in, w, b, out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
+                    st = lecnn_cpu_conv2d_dil(in, w, b, conv_out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
+                }
+                if (conv_out != out) {
+                    if (!st) f32_write_to_tensor(fot.data, out);
+                    lecnn_tensor_release(&fot);
                 }
                 break;
             }
@@ -1024,7 +1112,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
             case LECNN_OP_CLAMP: st = lecnn_cpu_clamp(in, out, nd->alpha, nd->beta); break;
             case LECNN_OP_PIXELSHUFFLE: st = lecnn_cpu_pixelshuffle(in, out, nd->upscale); break;
             case LECNN_OP_ADD: case LECNN_OP_MUL: case LECNN_OP_SUB: case LECNN_OP_DIV: {
-                const lecnn_tensor* b2 = &graph->slots[nd->inputs[1]];
+                const lecnn_tensor* b2 = bt2;
                 int same = in->dims == b2->dims && memcmp(in->shape, b2->shape, (size_t)in->dims * sizeof(int64_t)) == 0;
                 if (same) {
                     st = nd->op == LECNN_OP_ADD ? lecnn_cpu_add(in, b2, out)
@@ -1045,7 +1133,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                 st = lecnn_cpu_layernorm_ch(in, gm->data, bt2->data, nd->alpha, out);
                 break;
             }
-            case LECNN_OP_CONCAT: st = lecnn_cpu_concat(in, &graph->slots[nd->inputs[1]], out); break;
+            case LECNN_OP_CONCAT: st = lecnn_cpu_concat(in, bt2, out); break;
             case LECNN_OP_SIGMOID: st = lecnn_cpu_act(in, out, 0); break;
             case LECNN_OP_SILU: st = lecnn_cpu_act(in, out, 1); break;
             case LECNN_OP_GELU: st = lecnn_cpu_act(in, out, 2); break;
@@ -1077,6 +1165,13 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                 st = lecnn_cpu_transpose(in, out, perm);
                 break;
             }
+        }
+        if (converted) {
+            if (!st && out != real_out) {
+                if (fout.dims) { lecnn_tensor_resize(real_out, fout.dims, fout.shape); }
+                if (fout.data) f32_write_to_tensor(fout.data, real_out);
+            }
+            lecnn_tensor_release(&fin); lecnn_tensor_release(&fout); lecnn_tensor_release(&b2t);
         }
         if (st != LECNN_OK) { ctx->last_execute_ms = now_ms() - t0; return st; }
         for (uint32_t k = 0; k < nd->input_count; k++) {

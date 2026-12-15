@@ -1404,6 +1404,78 @@ int main(void) {
         if (qc8) lecnn_graph_destroy(qc8);
         if (qv8) lecnn_graph_destroy(qv8);
     }
+    /* 27g. Quantized chain: conv(I8w,F32in)->I8act -> conv(I8w,I8act fused)->F32 CPU vs Vulkan */
+    {
+        lecnn_graph *qc9 = NULL, *qv9 = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 8, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 901; lecnn_tensor_fill_random(&g->slots[in], 0.3f, &sd);
+            g->input_slot = in;
+            /* conv1: I8 weights 8->64 3x3 pad1 relu, output I8 scale 0.05 */
+            uint32_t w1 = lecnn_graph_add_weight(g, LECNN_I8, 4, (int64_t[]){64, 8, 3, 3});
+            uint32_t b1 = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){64, 1, 1, 1});
+            {
+                lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+                lecnn_tensor_create(&wf, LECNN_F32, 4, (int64_t[]){64, 8, 3, 3});
+                uint32_t s2 = 903; lecnn_tensor_fill_random(&wf, 0.08f, &s2);
+                g->slots[w1].scales = (float*)malloc(64 * sizeof(float));
+                lecnn_quantize_int8_per_channel(wf.data, lecnn_tensor_numel(&wf), 64,
+                                                (int8_t*)g->slots[w1].data, g->slots[w1].scales);
+                g->slots[w1].num_scales = 64; g->slots[w1].flags |= LECNN_TENSOR_HAS_SCALES | LECNN_TENSOR_WEIGHT;
+                lecnn_tensor_release(&wf);
+                lecnn_tensor_fill_random(&g->slots[b1], 0.05f, &s2);
+            }
+            uint32_t mid = lecnn_graph_add_slot(g);
+            lecnn_tensor_create(&g->slots[mid], LECNN_I8, 4, (int64_t[]){1, 64, 16, 16});
+            g->slots[mid].scales = (float*)malloc(sizeof(float)); g->slots[mid].scales[0] = 0.05f;
+            g->slots[mid].num_scales = 1; g->slots[mid].flags |= LECNN_TENSOR_HAS_SCALES;
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = w1; nd.bias = b1; nd.output = mid;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 1; nd.groups = 1; nd.relu = 1;
+            lecnn_graph_add_node(g, &nd);
+            /* conv2: I8 weights 64->64 1x1, I8 in -> F32 out */
+            uint32_t w2 = lecnn_graph_add_weight(g, LECNN_I8, 4, (int64_t[]){64, 64, 1, 1});
+            uint32_t b2 = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){64, 1, 1, 1});
+            {
+                lecnn_tensor wf; memset(&wf, 0, sizeof(wf));
+                lecnn_tensor_create(&wf, LECNN_F32, 4, (int64_t[]){64, 64, 1, 1});
+                uint32_t s2 = 907; lecnn_tensor_fill_random(&wf, 0.05f, &s2);
+                g->slots[w2].scales = (float*)malloc(64 * sizeof(float));
+                lecnn_quantize_int8_per_channel(wf.data, lecnn_tensor_numel(&wf), 64,
+                                                (int8_t*)g->slots[w2].data, g->slots[w2].scales);
+                g->slots[w2].num_scales = 64; g->slots[w2].flags |= LECNN_TENSOR_HAS_SCALES | LECNN_TENSOR_WEIGHT;
+                lecnn_tensor_release(&wf);
+                lecnn_tensor_fill_random(&g->slots[b2], 0.05f, &s2);
+            }
+            uint32_t o = lecnn_graph_add_slot(g);
+            memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = mid;
+            nd.weight = w2; nd.bias = b2; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.groups = 1; nd.relu = 0;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: quant-chain Vulkan unavailable\n"); lecnn_graph_destroy(g); break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "quant chain CPU runs" : "quant chain Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) qc9 = g; else qv9 = g;
+        }
+        if (qc9 && qv9) {
+            double d = maxdiff(&qc9->slots[qc9->output_slot], &qv9->slots[qv9->output_slot]);
+            printf("  quant-chain CPU-vs-Vulkan max diff = %g\n", d);
+            /* bound: conv1 step 0.05 -> per-element err <=0.025, conv2 sums 64 terms w_deq<=~0.05 => <=~0.08 */
+            CHECK(d < 0.15, "Vulkan quant chain matches CPU (<0.15, quant-boundary flips allowed)");
+        }
+        if (qc9) lecnn_graph_destroy(qc9);
+        if (qv9) lecnn_graph_destroy(qv9);
+    }
     /* 28. GlobalAvgPool + format-v5 save/load round-trip of a zoo graph */
     {
         lecnn_graph *pc = NULL, *pv = NULL;
