@@ -55,6 +55,10 @@
 #include "col2im_comp_spv.h"
 #include "reduce_bias_grad_comp_spv.h"
 #include "gradw_sgemm_comp_spv.h"
+#include "winograd_wtransform_comp_spv.h"
+#include "winograd_dtransform_comp_spv.h"
+#include "winograd_gemm_comp_spv.h"
+#include "winograd_inverse_comp_spv.h"
 #include "gradx_sgemm_comp_spv.h"
 #include "reduce_bias_grad_f32_comp_spv.h"
 
@@ -76,7 +80,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_dil, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_conv_int8w, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradw_w32, pipe_gradw_s, pipe_gradx, pipe_gradx_w32, pipe_gradx_s, pipe_col2im, pipe_gbias, pipe_gbias32, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias, pipe_act, pipe_pool, pipe_softmax, pipe_caffine, pipe_resize, pipe_transpose, pipe_linear, pipe_sub, pipe_div, pipe_bbcast, pipe_slice_ch, pipe_chshuffle, pipe_ew4, pipe_gap, pipe_ln;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_dil, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_conv_int8w, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradw_w32, pipe_gradw_s, pipe_gradx, pipe_gradx_w32, pipe_gradx_s, pipe_wino_wt, pipe_wino_dt, pipe_wino_gemm, pipe_wino_inv, pipe_col2im, pipe_gbias, pipe_gbias32, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias, pipe_act, pipe_pool, pipe_softmax, pipe_caffine, pipe_resize, pipe_transpose, pipe_linear, pipe_sub, pipe_div, pipe_bbcast, pipe_slice_ch, pipe_chshuffle, pipe_ew4, pipe_gap, pipe_ln;
     int has_coop_matrix;
     int has_subgroup_size_control;
     int force_wave32_ok; /* driver allows requiredSubgroupSize=32 for compute */
@@ -837,6 +841,58 @@ lecnn_status vk_dispatch_conv(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer*
     return dispatch(c, c->pipe_conv, in, w, bias, out, NULL, &p, sizeof(p),
                     (wout + 15) / 16, (hout + 7) / 8, n * (cout / ocb));
 }
+typedef struct { uint32_t cout, cin, count; } wino_wt_push_t;
+typedef struct { uint32_t cin, hin, win, hout, wout; int32_t ph, pw; uint32_t tiles_w; } wino_dt_push_t;
+typedef struct { uint32_t cout, tiles, cin; uint32_t grid_m, grid_n; } wino_gemm_push_t;
+typedef struct { uint32_t cout, hout, wout, tiles_w, relu; } wino_inv_push_t;
+/* Winograd F(2,3) FP32 conv (dense, k=3x3, stride 1, dilation 1, n==1).
+ * Workspace: U (16*cout*cin), D (16*cin*tiles), M (16*cout*tiles) floats. */
+lecnn_status vk_dispatch_conv_winograd(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
+                                       uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
+                                       uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw,
+                                       uint32_t relu, uint32_t groups, uint32_t dil_h, uint32_t dil_w) {
+    if (!c->pipe_wino_wt || !c->pipe_wino_dt || !c->pipe_wino_gemm || !c->pipe_wino_inv) return LECNN_ERR_UNSUPPORTED;
+    if (n != 1 || kh != 3 || kw != 3 || sh != 1 || sw != 1 || (groups ? groups : 1) != 1 || dil_h != 1 || dil_w != 1 || !bias)
+        return LECNN_ERR_UNSUPPORTED;
+    uint32_t hout = h + 2u * (uint32_t)ph - kh + 1;
+    uint32_t wout = wd + 2u * (uint32_t)pw - kw + 1;
+    uint32_t th = (hout + 1) / 2, tw = (wout + 1) / 2;
+    uint32_t tiles = th * tw;
+    vk_buffer* ubuf = vk_buffer_acquire(c, (size_t)16 * cout * cin * 4);
+    vk_buffer* dbuf = vk_buffer_acquire(c, (size_t)16 * cin * tiles * 4);
+    vk_buffer* mbuf = vk_buffer_acquire(c, (size_t)16 * cout * tiles * 4);
+    if (!ubuf || !dbuf || !mbuf) {
+        if (ubuf) vk_buffer_release(c, ubuf);
+        if (dbuf) vk_buffer_release(c, dbuf);
+        if (mbuf) vk_buffer_release(c, mbuf);
+        return LECNN_ERR_UNSUPPORTED;
+    }
+    lecnn_status st;
+    {   /* weight transform */
+        wino_wt_push_t p = { cout, cin, cout * cin };
+        st = dispatch(c, c->pipe_wino_wt, w, NULL, NULL, ubuf, NULL, &p, sizeof(p),
+                      ((cout * cin) + 255) / 256, 1, 1);
+    }
+    if (st == LECNN_OK) { /* input transform */
+        wino_dt_push_t p = { cin, h, wd, hout, wout, ph, pw, tw };
+        uint32_t cnt = cin * tiles;
+        st = dispatch(c, c->pipe_wino_dt, in, NULL, NULL, dbuf, NULL, &p, sizeof(p), (cnt + 255) / 256, 1, 1);
+    }
+    if (st == LECNN_OK) { /* batched GEMM over xi */
+        uint32_t gm = (cout + 63) / 64, gn = (tiles + 63) / 64;
+        wino_gemm_push_t p = { cout, tiles, cin, gm, gn };
+        st = dispatch(c, c->pipe_wino_gemm, ubuf, dbuf, NULL, mbuf, NULL, &p, sizeof(p), gm * gn, 1, 16);
+    }
+    if (st == LECNN_OK) { /* inverse transform + bias/relu */
+        wino_inv_push_t p = { cout, hout, wout, tw, relu };
+        uint32_t cnt = cout * tiles;
+        st = dispatch(c, c->pipe_wino_inv, mbuf, bias, NULL, out, NULL, &p, sizeof(p), (cnt + 255) / 256, 1, 1);
+    }
+    vk_buffer_release(c, ubuf);
+    vk_buffer_release(c, dbuf);
+    vk_buffer_release(c, mbuf);
+    return st;
+}
 typedef struct { uint32_t n, cin, h, w, cout, kh, kw, sh, sw; int32_t ph, pw; uint32_t relu; uint32_t groups; uint32_t ocb; uint32_t dil_h, dil_w; } conv_dil_push_t;
 lecnn_status vk_dispatch_conv_dil(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
                                  uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
@@ -1439,6 +1495,10 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
         c->pipe_col2im = make_pipeline(c, col2im_comp_spv, sizeof(col2im_comp_spv) / 4);
         c->pipe_gbias = make_pipeline(c, reduce_bias_grad_comp_spv, sizeof(reduce_bias_grad_comp_spv) / 4);
     c->pipe_gradw_s = make_pipeline(c, gradw_sgemm_comp_spv, sizeof(gradw_sgemm_comp_spv) / 4);
+    c->pipe_wino_wt = make_pipeline(c, winograd_wtransform_comp_spv, sizeof(winograd_wtransform_comp_spv) / 4);
+    c->pipe_wino_dt = make_pipeline(c, winograd_dtransform_comp_spv, sizeof(winograd_dtransform_comp_spv) / 4);
+    c->pipe_wino_gemm = make_pipeline(c, winograd_gemm_comp_spv, sizeof(winograd_gemm_comp_spv) / 4);
+    c->pipe_wino_inv = make_pipeline(c, winograd_inverse_comp_spv, sizeof(winograd_inverse_comp_spv) / 4);
     c->pipe_gradx_s = make_pipeline(c, gradx_sgemm_comp_spv, sizeof(gradx_sgemm_comp_spv) / 4);
     c->pipe_gbias32 = make_pipeline(c, reduce_bias_grad_f32_comp_spv, sizeof(reduce_bias_grad_f32_comp_spv) / 4);
     }
@@ -1519,6 +1579,10 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_col2im) vkDestroyPipeline(c->device, c->pipe_col2im, NULL);
     if (c->pipe_gbias) vkDestroyPipeline(c->device, c->pipe_gbias, NULL);
     if (c->pipe_gradw_s) vkDestroyPipeline(c->device, c->pipe_gradw_s, NULL);
+    if (c->pipe_wino_wt) vkDestroyPipeline(c->device, c->pipe_wino_wt, NULL);
+    if (c->pipe_wino_dt) vkDestroyPipeline(c->device, c->pipe_wino_dt, NULL);
+    if (c->pipe_wino_gemm) vkDestroyPipeline(c->device, c->pipe_wino_gemm, NULL);
+    if (c->pipe_wino_inv) vkDestroyPipeline(c->device, c->pipe_wino_inv, NULL);
     if (c->pipe_gradx_s) vkDestroyPipeline(c->device, c->pipe_gradx_s, NULL);
     if (c->pipe_gbias32) vkDestroyPipeline(c->device, c->pipe_gbias32, NULL);
     if (c->pipe_convert32) vkDestroyPipeline(c->device, c->pipe_convert32, NULL);

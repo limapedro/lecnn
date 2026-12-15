@@ -1,0 +1,56 @@
+#version 450
+/* Winograd F(2,3) inverse transform: out2x2 = A^T * M * A per (oc, tile),
+ * plus bias and optional relu. One thread per (oc, tile). */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer MBuf { float m_data[]; };
+layout(set = 0, binding = 1) readonly buffer Bias { float b_data[]; };
+layout(set = 0, binding = 3) buffer Out { float out_data[]; };
+layout(push_constant) uniform Push {
+    uint cout, hout, wout, tiles_w, relu;
+} p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint tiles_h = (p.hout + 1u) >> 1;
+    uint tiles = tiles_h * p.tiles_w;
+    if (idx >= p.cout * tiles) return;
+    uint tile = idx % tiles;
+    uint oc = idx / tiles;
+    uint ty = tile / p.tiles_w;
+    uint tx = tile - ty * p.tiles_w;
+    /* M layout [16][cout][tiles]: m[xi] at xi*cout*tiles + oc*tiles + tile */
+    uint mb = oc * tiles + tile;
+    uint stride = p.cout * tiles;
+    float m00 = m_data[mb],            m01 = m_data[mb + stride],
+          m02 = m_data[mb + 2u * stride], m03 = m_data[mb + 3u * stride],
+          m10 = m_data[mb + 4u * stride], m11 = m_data[mb + 5u * stride],
+          m12 = m_data[mb + 6u * stride], m13 = m_data[mb + 7u * stride],
+          m20 = m_data[mb + 8u * stride], m21 = m_data[mb + 9u * stride],
+          m22 = m_data[mb + 10u * stride], m23 = m_data[mb + 11u * stride],
+          m30 = m_data[mb + 12u * stride], m31 = m_data[mb + 13u * stride],
+          m32 = m_data[mb + 14u * stride], m33 = m_data[mb + 15u * stride];
+    /* tmp = A^T * M (2x4), A^T = [[1,1,1,0],[0,1,-1,-1]] (verified numerically) */
+    float t00 = m00 + m10 + m20, t01 = m01 + m11 + m21, t02 = m02 + m12 + m22, t03 = m03 + m13 + m23;
+    float t10 = m10 - m20 - m30, t11 = m11 - m21 - m31, t12 = m12 - m22 - m32, t13 = m13 - m23 - m33;
+    /* out = tmp * A (2x2) */
+    float o00 = t00 + t01 + t02, o01 = t01 - t02 - t03;
+    float o10 = t10 + t11 + t12, o11 = t11 - t12 - t13;
+    float bias = b_data[oc];
+    uint oy = ty * 2u, ox = tx * 2u;
+    uint obase = oc * p.hout * p.wout;
+    if (oy < p.hout && ox < p.wout) {
+        float v = o00 + bias; if (p.relu != 0u && v < 0.0) v = 0.0;
+        out_data[obase + oy * p.wout + ox] = v;
+    }
+    if (oy < p.hout && ox + 1u < p.wout) {
+        float v = o01 + bias; if (p.relu != 0u && v < 0.0) v = 0.0;
+        out_data[obase + oy * p.wout + ox + 1u] = v;
+    }
+    if (oy + 1u < p.hout && ox < p.wout) {
+        float v = o10 + bias; if (p.relu != 0u && v < 0.0) v = 0.0;
+        out_data[obase + (oy + 1u) * p.wout + ox] = v;
+    }
+    if (oy + 1u < p.hout && ox + 1u < p.wout) {
+        float v = o11 + bias; if (p.relu != 0u && v < 0.0) v = 0.0;
+        out_data[obase + (oy + 1u) * p.wout + ox + 1u] = v;
+    }
+}

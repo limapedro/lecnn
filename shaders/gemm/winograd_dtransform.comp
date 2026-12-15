@@ -1,0 +1,48 @@
+#version 450
+/* Winograd F(2,3) input transform: D[xi][cin][tile] = B^T * patch * B per
+ * 4x4 input patch (2x2 output tile), zero-filled outside. One thread per
+ * (tile, ic). xi = row*4+col. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { float in_data[]; };
+layout(set = 0, binding = 3) buffer D { float d_data[]; };
+layout(push_constant) uniform Push {
+    uint cin, hin, win, hout, wout;
+    int pad_h, pad_w;
+    uint tiles_w; /* wout tiles */
+} p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint tiles = ((p.hout + 1u) >> 1) * p.tiles_w;
+    if (idx >= p.cin * tiles) return;
+    uint tile = idx % tiles;
+    uint ic = idx / tiles;
+    uint ty = tile / p.tiles_w;
+    uint tx = tile - ty * p.tiles_w;
+    float d[4][4];
+    for (uint j = 0; j < 4u; j++)
+        for (uint i = 0; i < 4u; i++) {
+            int iy = int(ty * 2u) + int(j) - p.pad_h;
+            int ix = int(tx * 2u) + int(i) - p.pad_w;
+            d[j][i] = (iy >= 0 && ix >= 0 && iy < int(p.hin) && ix < int(p.win))
+                ? in_data[(ic * p.hin + uint(iy)) * p.win + uint(ix)] : 0.0;
+        }
+    /* tmp = B^T * d */
+    float t[4][4];
+    for (uint j = 0; j < 4u; j++) {
+        t[0][j] = d[0][j] - d[2][j];
+        t[1][j] = d[1][j] + d[2][j];
+        t[2][j] = -d[1][j] + d[2][j];
+        t[3][j] = d[1][j] - d[3][j];
+    }
+    /* out = tmp * B */
+    float o[4][4];
+    for (uint i = 0; i < 4u; i++) {
+        o[i][0] = t[i][0] - t[i][2];
+        o[i][1] = t[i][1] + t[i][2];
+        o[i][2] = -t[i][1] + t[i][2];
+        o[i][3] = t[i][1] - t[i][3];
+    }
+    uint base = ic * tiles + tile;
+    for (uint xi = 0; xi < 16u; xi++)
+        d_data[xi * p.cin * tiles + base] = o[xi >> 2][xi & 3u];
+}

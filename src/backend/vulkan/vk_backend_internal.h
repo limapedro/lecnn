@@ -33,6 +33,10 @@ lecnn_status vk_dispatch_conv(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffe
                               vk_buffer* out, uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
                               uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
                               int32_t ph, int32_t pw, uint32_t relu, uint32_t groups);
+lecnn_status vk_dispatch_conv_winograd(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
+                                       uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
+                                       uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw,
+                                       uint32_t relu, uint32_t groups, uint32_t dil_h, uint32_t dil_w);
 lecnn_status vk_dispatch_conv_dil(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
                                  uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
                                  uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw,

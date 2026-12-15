@@ -1,0 +1,36 @@
+#version 450
+/* Winograd F(2,3) weight transform: U[xi][cout][cin] = G * W[cout][cin] * G^T
+ * per (oc, ic). xi index = a*4+b (row a, col b of the 4x4 transformed kernel). */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer W { float w_data[]; };
+layout(set = 0, binding = 3) buffer U { float u_data[]; };
+layout(push_constant) uniform Push { uint cout; uint cin; uint count; } p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.count) return;
+    uint ic = idx % p.cin;
+    uint oc = idx / p.cin;
+    uint base = (oc * p.cin + ic) * 9u;
+    float g00 = w_data[base + 0u], g01 = w_data[base + 1u], g02 = w_data[base + 2u];
+    float g10 = w_data[base + 3u], g11 = w_data[base + 4u], g12 = w_data[base + 5u];
+    float g20 = w_data[base + 6u], g21 = w_data[base + 7u], g22 = w_data[base + 8u];
+    /* tmp = G * g (4x3): tmp[i][j] = sum_k G[i][k] * g[k][j] */
+    float t00 = g00,                       t01 = g01,                       t02 = g02;
+    float t10 = (g00 + g10 + g20) * 0.5,   t11 = (g01 + g11 + g21) * 0.5,   t12 = (g02 + g12 + g22) * 0.5;
+    float t20 = (g00 - g10 + g20) * 0.5,   t21 = (g01 - g11 + g21) * 0.5,   t22 = (g02 - g12 + g22) * 0.5;
+    float t30 = g20,                       t31 = g21,                       t32 = g22;
+    /* U = tmp * G^T (4x4): columns combined identically */
+    float u00 = t00,                 u01 = (t00 + t01 + t02) * 0.5, u02 = (t00 - t01 + t02) * 0.5, u03 = t02;
+    float u10 = t10,                 u11 = (t10 + t11 + t12) * 0.5, u12 = (t10 - t11 + t12) * 0.5, u13 = t12;
+    float u20 = t20,                 u21 = (t20 + t21 + t22) * 0.5, u22 = (t20 - t21 + t22) * 0.5, u23 = t22;
+    float u30 = t30,                 u31 = (t30 + t31 + t32) * 0.5, u32 = (t30 - t31 + t32) * 0.5, u33 = t32;
+    uint ubase = oc * p.cin + ic;
+    u_data[ubase] = u00;             u_data[ubase + p.cout * p.cin] = u01;
+    u_data[ubase + 2u * p.cout * p.cin] = u02; u_data[ubase + 3u * p.cout * p.cin] = u03;
+    u_data[ubase + 4u * p.cout * p.cin] = u10; u_data[ubase + 5u * p.cout * p.cin] = u11;
+    u_data[ubase + 6u * p.cout * p.cin] = u12; u_data[ubase + 7u * p.cout * p.cin] = u13;
+    u_data[ubase + 8u * p.cout * p.cin] = u20; u_data[ubase + 9u * p.cout * p.cin] = u21;
+    u_data[ubase + 10u * p.cout * p.cin] = u22; u_data[ubase + 11u * p.cout * p.cin] = u23;
+    u_data[ubase + 12u * p.cout * p.cin] = u30; u_data[ubase + 13u * p.cout * p.cin] = u31;
+    u_data[ubase + 14u * p.cout * p.cin] = u32; u_data[ubase + 15u * p.cout * p.cin] = u33;
+}
