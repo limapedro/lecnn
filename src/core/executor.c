@@ -59,8 +59,10 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
     switch (nd->op) {
         case LECNN_OP_CONV2D: {
             const lecnn_tensor* w = &g->slots[nd->weight];
-            int64_t ho = (in->shape[2] + 2 * nd->pad_h - w->shape[2]) / (int64_t)nd->stride_h + 1;
-            int64_t wo = (in->shape[3] + 2 * nd->pad_w - w->shape[3]) / (int64_t)nd->stride_w + 1;
+            int64_t dh = nd->kernel_h ? nd->kernel_h : 1, dw = nd->kernel_w ? nd->kernel_w : 1;
+            int64_t khe = (w->shape[2] - 1) * dh + 1, kwe = (w->shape[3] - 1) * dw + 1;
+            int64_t ho = (in->shape[2] + 2 * nd->pad_h - khe) / (int64_t)nd->stride_h + 1;
+            int64_t wo = (in->shape[3] + 2 * nd->pad_w - kwe) / (int64_t)nd->stride_w + 1;
             int64_t s[4] = { in->shape[0], w->shape[0], ho, wo };
             return device_only ? lecnn_tensor_resize_nodata(out, 4, s) : lecnn_tensor_resize(out, 4, s);
         }
@@ -73,8 +75,19 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
         }
         case LECNN_OP_ADD: case LECNN_OP_MUL: case LECNN_OP_SUB: case LECNN_OP_DIV: {
             const lecnn_tensor* b = &g->slots[nd->inputs[1]];
-            if (memcmp(in->shape, b->shape, (size_t)in->dims * sizeof(int64_t))) return LECNN_ERR_INVALID_ARGUMENT;
-            return device_only ? lecnn_tensor_resize_nodata(out, in->dims, in->shape) : lecnn_tensor_resize(out, in->dims, in->shape);
+            if (in->dims > 4 || b->dims > 4) return LECNN_ERR_INVALID_ARGUMENT;
+            int64_t as[4] = {1, 1, 1, 1}, bs[4] = {1, 1, 1, 1}, os[4];
+            for (int k = 0; k < in->dims; k++) as[4 - in->dims + k] = in->shape[k];
+            for (int k = 0; k < b->dims; k++) bs[4 - b->dims + k] = b->shape[k];
+            for (int d = 0; d < 4; d++) {
+                if (as[d] == bs[d]) os[d] = as[d];
+                else if (as[d] == 1) os[d] = bs[d];
+                else if (bs[d] == 1) os[d] = as[d];
+                else return LECNN_ERR_INVALID_ARGUMENT;
+            }
+            int odims = in->dims > b->dims ? in->dims : b->dims;
+            return device_only ? lecnn_tensor_resize_nodata(out, odims, os + (4 - odims))
+                               : lecnn_tensor_resize(out, odims, os + (4 - odims));
         }
         case LECNN_OP_CONCAT: {
             const lecnn_tensor* b = &g->slots[nd->inputs[1]];
@@ -86,7 +99,7 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
         case LECNN_OP_MAXPOOL2D: case LECNN_OP_AVGPOOL2D: {
             if (in->dims != 4 || !nd->kernel_h || !nd->kernel_w) return LECNN_ERR_INVALID_ARGUMENT;
             int64_t ho, wo;
-            if (nd->groups == 1) { /* ceil_mode: groups field carries the flag for pool ops */
+            if (nd->groups & 1u) { /* pool flags in groups: bit0=ceil_mode, bit1=count_include_pad */
                 ho = (in->shape[2] + 2 * nd->pad_h - nd->kernel_h + (int64_t)nd->stride_h - 1) / (int64_t)nd->stride_h + 1;
                 wo = (in->shape[3] + 2 * nd->pad_w - nd->kernel_w + (int64_t)nd->stride_w - 1) / (int64_t)nd->stride_w + 1;
                 while (ho > 1 && (ho - 1) * (int64_t)nd->stride_h >= in->shape[2] + nd->pad_h) ho--;
@@ -99,12 +112,22 @@ static lecnn_status infer(lecnn_graph* g, const lecnn_node* nd, int device_only)
             int64_t s[4] = { in->shape[0], in->shape[1], ho, wo };
             return device_only ? lecnn_tensor_resize_nodata(out, 4, s) : lecnn_tensor_resize(out, 4, s);
         }
+        case LECNN_OP_SLICE_CH: {
+            if (in->dims != 4 || nd->kernel_w <= nd->kernel_h || nd->kernel_w > (uint32_t)in->shape[1]) return LECNN_ERR_INVALID_ARGUMENT;
+            int64_t s[4] = { in->shape[0], (int64_t)(nd->kernel_w - nd->kernel_h), in->shape[2], in->shape[3] };
+            return device_only ? lecnn_tensor_resize_nodata(out, 4, s) : lecnn_tensor_resize(out, 4, s);
+        }
+        case LECNN_OP_CHANNEL_SHUFFLE: {
+            if (in->dims != 4 || !nd->upscale || in->shape[1] % nd->upscale) return LECNN_ERR_INVALID_ARGUMENT;
+            return device_only ? lecnn_tensor_resize_nodata(out, 4, in->shape) : lecnn_tensor_resize(out, 4, in->shape);
+        }
         case LECNN_OP_GLOBAL_AVGPOOL: {
             int64_t s[4] = { in->shape[0], in->shape[1], 1, 1 };
             return device_only ? lecnn_tensor_resize_nodata(out, 4, s) : lecnn_tensor_resize(out, 4, s);
         }
         case LECNN_OP_SIGMOID: case LECNN_OP_SILU: case LECNN_OP_GELU: case LECNN_OP_MISH:
-        case LECNN_OP_TANH: case LECNN_OP_HARDSWISH: case LECNN_OP_ERF: case LECNN_OP_SOFTMAX_CH: case LECNN_OP_CHANNEL_AFFINE:
+        case LECNN_OP_TANH: case LECNN_OP_HARDSWISH: case LECNN_OP_ERF: case LECNN_OP_SOFTPLUS:
+        case LECNN_OP_SOFTMAX_CH: case LECNN_OP_CHANNEL_AFFINE: case LECNN_OP_LAYERNORM_CH:
             return device_only ? lecnn_tensor_resize_nodata(out, in->dims, in->shape) : lecnn_tensor_resize(out, in->dims, in->shape);
         case LECNN_OP_RESIZE: {
             if (in->dims != 4 || !nd->kernel_h || !nd->kernel_w) return LECNN_ERR_INVALID_ARGUMENT;
@@ -242,6 +265,9 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
             lecnn_tensor* in = &graph->slots[nd->inputs[0]];
             lecnn_tensor* out = &graph->slots[nd->output];
             double node_t0 = now_ms();
+            if (getenv("LECNN_DEBUG")) fprintf(stderr, "[node] %u op=%d in=%lldx%lldx%lldx%lld w=%u b=%u\n", i, (int)nd->op,
+                (long long)in->shape[0], (long long)in->shape[1], (long long)in->shape[2], (long long)in->shape[3],
+                nd->weight, nd->bias);
             /* free host data of transient to save CPU RAM during GPU path */
             if (!save_acts && nd->op != LECNN_OP_RELU && nd->op != LECNN_OP_LEAKY_RELU && nd->op != LECNN_OP_CLAMP) {
                 free(out->data); out->data = NULL;
@@ -258,6 +284,11 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                 if (!outbuf) return LECNN_ERR_BACKEND;
             }
             vk_buffer* inbuf2 = (vk_buffer*)in->device_buffer;
+            if (!inbuf2 && in->data) { /* constant/weight slot used as a node input (e.g. binary-op operand) */
+                inbuf2 = vk_buffer_acquire(vk, in->size_bytes);
+                if (!inbuf2 || vk_upload(vk, inbuf2, in->data, in->size_bytes) != LECNN_OK) return LECNN_ERR_BACKEND;
+                in->device_buffer = inbuf2;
+            }
             if (!inbuf2) return LECNN_ERR_BACKEND;
             /* dtype normalization scratch state (conv): cinbuf = effective activation buffer */
             vk_buffer* cinbuf = inbuf2;
@@ -287,7 +318,8 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     if (w->dtype == LECNN_F16 && eff_in_dt == LECNN_F16) { /* FP16 coop-matrix GEMM (1x1) */
                         uint32_t M = (uint32_t)w->shape[0], K = (uint32_t)in->shape[1];
                         uint32_t HW = (uint32_t)(in->shape[2] * in->shape[3]);
-                        int eligible = vk_has_coop_matrix(vk) && nd->weight != UINT32_MAX &&
+                        int dil1 = (nd->kernel_h <= 1 && nd->kernel_w <= 1); /* GEMM/tiled gathers assume dilation 1 */
+                        int eligible = dil1 && vk_has_coop_matrix(vk) && nd->weight != UINT32_MAX &&
                             w->shape[2] == 1 && w->shape[3] == 1 && nd->stride_h == 1 && nd->stride_w == 1 &&
                             nd->pad_h == 0 && nd->pad_w == 0 && (nd->groups <= 1) &&
                             in->shape[0] == 1 &&
@@ -305,7 +337,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         }
                         if (eligible && nd->bias == UINT32_MAX) return LECNN_ERR_INVALID_ARGUMENT;
                         /* Implicit-GEMM FP16 conv (any k, stride 1; bias via epilogue kernel). */
-                        if (nd->bias != UINT32_MAX && (nd->groups <= 1) && nd->stride_h == 1 && nd->stride_w == 1 &&
+                        if (dil1 && nd->bias != UINT32_MAX && (nd->groups <= 1) && nd->stride_h == 1 && nd->stride_w == 1 &&
                             in->shape[0] == 1) {
                             vk_buffer* wbuf16 = upload_weight(vk, w);
                             if (!wbuf16) return LECNN_ERR_BACKEND;
@@ -321,7 +353,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             /* UNSUPPORTED (shape/subgroup): fall through to tiled FP16. */
                         }
                         /* Tiled FP16 direct conv (dense stride-1, any k<=5, bias fused in-shader). */
-                        if (nd->bias != UINT32_MAX && (nd->groups <= 1) && nd->stride_h == 1 && nd->stride_w == 1 &&
+                        if (dil1 && nd->bias != UINT32_MAX && (nd->groups <= 1) && nd->stride_h == 1 && nd->stride_w == 1 &&
                             w->shape[2] <= 5 && w->shape[3] <= 5 && (w->shape[0] % 4 == 0)) {
                             vk_buffer* wbuf16 = upload_weight(vk, w);
                             if (!wbuf16) return LECNN_ERR_BACKEND;
@@ -335,7 +367,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             /* UNSUPPORTED (no shaderFloat16 pipeline): fall through to CPU fallback */
                         }
                         /* Direct FP16 conv (odd shapes, e.g. cout=3 tail conv) before CPU fallback. */
-                        if (nd->bias != UINT32_MAX) {
+                        if (dil1 && nd->bias != UINT32_MAX) {
                             vk_buffer* wbuf16 = upload_weight(vk, w);
                             lecnn_tensor* bt = &graph->slots[nd->bias];
                             vk_buffer* bbuf16 = upload_weight(vk, bt);
@@ -358,7 +390,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             lecnn_status s2 = tensor_to_f32(in, &fin);
                             if (!s2) s2 = tensor_to_f32(w, &fw);
                             const lecnn_tensor* bb = nd->bias != UINT32_MAX ? &graph->slots[nd->bias] : NULL;
-                            if (!s2) s2 = lecnn_cpu_conv2d(&fin, &fw, bb, &fo, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
+                            if (!s2) s2 = lecnn_cpu_conv2d_dil(&fin, &fw, bb, &fo, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
                             if (!s2) { f32_write_to_tensor(fo.data, out); s2 = vk_upload(vk, outbuf, out->data, out->size_bytes); }
                             lecnn_tensor_release(&fin); lecnn_tensor_release(&fw); lecnn_tensor_release(&fo);
                             if (s2 != LECNN_OK) return s2;
@@ -394,7 +426,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             if (!sbuf || vk_upload(vk, sbuf, w->scales, (size_t)w->shape[0] * 4) != LECNN_OK) return LECNN_ERR_BACKEND;
                             w->device_buffer2 = sbuf;
                         }
-                        if (in->dtype == LECNN_I8 && nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
+                        if (in->dtype == LECNN_I8 && nd->kernel_h <= 1 && nd->kernel_w <= 1 && nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
                             in->shape[0] == 1 && in->scales && in->num_scales >= 1) {
                             lecnn_status fs = vk_dispatch_conv_gemm_int4_fused(vk, wpbuf, cinbuf, sbuf, bbuf4, coutbuf,
                                 (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
@@ -403,8 +435,8 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             if (fs == LECNN_OK) break;
                             if (fs != LECNN_ERR_UNSUPPORTED) return fs;
                         }
-                        if (in->dtype == LECNN_I8) {
-                            /* Fallback: flush, dequantize both, CPU conv, upload. */
+                        if (in->dtype == LECNN_I8 || nd->kernel_h > 1 || nd->kernel_w > 1) {
+                            /* Fallback (also for dilated): flush, dequantize both, CPU conv, upload. */
                             {
                                 lecnn_tensor fin, dw4, fo4;
                                 memset(&fin, 0, sizeof(fin)); memset(&dw4, 0, sizeof(dw4)); memset(&fo4, 0, sizeof(fo4));
@@ -415,7 +447,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                                 if (!s2) {
                                     lecnn_dequantize_int4_per_channel((const uint8_t*)w->data, lecnn_tensor_numel(w),
                                                                       (uint32_t)w->shape[0], w->scales, dw4.data);
-                                    s2 = lecnn_cpu_conv2d(&fin, &dw4, bt, &fo4, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
+                                    s2 = lecnn_cpu_conv2d_dil(&fin, &dw4, bt, &fo4, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
                                 }
                                 if (!s2) { f32_write_to_tensor(fo4.data, out); s2 = vk_upload(vk, outbuf, out->data, out->size_bytes); }
                                 lecnn_tensor_release(&fin); lecnn_tensor_release(&dw4); lecnn_tensor_release(&fo4);
@@ -442,7 +474,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             w->device_buffer2 = sbuf8;
                         }
                         if (!bbuf8 || !wbuf8) return LECNN_ERR_BACKEND;
-                        if (in->dtype == LECNN_I8 && nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
+                        if (in->dtype == LECNN_I8 && nd->kernel_h <= 1 && nd->kernel_w <= 1 && nd->stride_h == 1 && nd->stride_w == 1 && (nd->groups <= 1) &&
                             in->shape[0] == 1 && in->scales && in->num_scales >= 1) {
                             lecnn_status fs = vk_dispatch_conv_gemm_int8_fused(vk, wbuf8, cinbuf, sbuf8, bbuf8, coutbuf,
                                 (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
@@ -462,7 +494,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                             if (!s2) {
                                 lecnn_dequantize_int8_per_channel((const int8_t*)w->data, lecnn_tensor_numel(w),
                                                                   (uint32_t)w->shape[0], w->scales, dw8.data);
-                                s2 = lecnn_cpu_conv2d(&fin, &dw8, bt, &fo8, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
+                                s2 = lecnn_cpu_conv2d_dil(&fin, &dw8, bt, &fo8, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
                             }
                             if (!s2) { f32_write_to_tensor(fo8.data, out); s2 = vk_upload(vk, outbuf, out->data, out->size_bytes); }
                             lecnn_tensor_release(&fin); lecnn_tensor_release(&dw8); lecnn_tensor_release(&fo8);
@@ -479,10 +511,17 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         bbuf = upload_weight(vk, bt);
                         if (!bbuf) return LECNN_ERR_BACKEND;
                     } else { static vk_buffer* zero_buf = NULL; (void)zero_buf; /* bias required by shader; graphs always provide one */ return LECNN_ERR_INVALID_ARGUMENT; }
-                    if (vk_dispatch_conv(vk, cinbuf, wbuf, bbuf, coutbuf,
-                        (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
-                        (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
-                        nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->relu, nd->groups ? nd->groups : 1) != LECNN_OK) return LECNN_ERR_BACKEND;
+                    uint32_t dilh = nd->kernel_h ? nd->kernel_h : 1, dilw = nd->kernel_w ? nd->kernel_w : 1;
+                    lecnn_status cds = (dilh > 1 || dilw > 1)
+                        ? vk_dispatch_conv_dil(vk, cinbuf, wbuf, bbuf, coutbuf,
+                            (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                            (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
+                            nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->relu, nd->groups ? nd->groups : 1, dilh, dilw)
+                        : vk_dispatch_conv(vk, cinbuf, wbuf, bbuf, coutbuf,
+                            (uint32_t)in->shape[0], (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                            (uint32_t)w->shape[0], (uint32_t)w->shape[2], (uint32_t)w->shape[3],
+                            nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->relu, nd->groups ? nd->groups : 1);
+                    if (cds != LECNN_OK) return LECNN_ERR_BACKEND;
                     break;
                 }
                 case LECNN_OP_RELU: case LECNN_OP_LEAKY_RELU: case LECNN_OP_CLAMP: {
@@ -531,10 +570,19 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
                     }
-                    lecnn_status ds = nd->op == LECNN_OP_ADD ? vk_dispatch_add(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out))
-                        : nd->op == LECNN_OP_MUL ? vk_dispatch_mul(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out))
-                        : nd->op == LECNN_OP_SUB ? vk_dispatch_sub(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out))
-                        : vk_dispatch_div(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out));
+                    int same_shape = in->dims == bt->dims &&
+                        memcmp(in->shape, bt->shape, (size_t)in->dims * sizeof(int64_t)) == 0;
+                    lecnn_status ds;
+                    if (same_shape) {
+                        ds = nd->op == LECNN_OP_ADD ? vk_dispatch_add(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out))
+                            : nd->op == LECNN_OP_MUL ? vk_dispatch_mul(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out))
+                            : nd->op == LECNN_OP_SUB ? vk_dispatch_sub(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out))
+                            : vk_dispatch_div(vk, abuf, bbuf, dstb, (uint64_t)lecnn_tensor_numel(out));
+                    } else {
+                        uint32_t bmode = nd->op == LECNN_OP_ADD ? 0 : nd->op == LECNN_OP_MUL ? 1 : nd->op == LECNN_OP_SUB ? 2 : 3;
+                        ds = vk_dispatch_binary_bcast(vk, abuf, bbuf, dstb, bmode,
+                            in->shape, in->dims, bt->shape, bt->dims, out->shape, out->dims);
+                    }
                     if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_b) vk_buffer_release(vk, scr_b);
@@ -558,9 +606,9 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     break;
                 }
                 case LECNN_OP_SIGMOID: case LECNN_OP_SILU: case LECNN_OP_GELU: case LECNN_OP_MISH:
-                case LECNN_OP_TANH: case LECNN_OP_HARDSWISH: case LECNN_OP_ERF: {
+                case LECNN_OP_TANH: case LECNN_OP_HARDSWISH: case LECNN_OP_ERF: case LECNN_OP_SOFTPLUS: {
                     static const uint32_t mode_of[16] = {0,0,0,0,0,0,0,0,0,0,0,0,1,2,3,4};
-                    uint32_t mode = nd->op == LECNN_OP_HARDSWISH ? 5 : (nd->op == LECNN_OP_ERF ? 6 : mode_of[nd->op]);
+                    uint32_t mode = nd->op == LECNN_OP_HARDSWISH ? 5 : (nd->op == LECNN_OP_ERF ? 6 : (nd->op == LECNN_OP_SOFTPLUS ? 7 : mode_of[nd->op]));
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
                     if (in->dtype == LECNN_F16) {
@@ -593,17 +641,20 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         if (!scr_out) return LECNN_ERR_BACKEND;
                         dstb = scr_out;
                     }
-                    uint32_t mode = nd->op == LECNN_OP_MAXPOOL2D ? 0 : (nd->op == LECNN_OP_AVGPOOL2D ? 1 : 2);
+                    uint32_t mode = nd->op == LECNN_OP_MAXPOOL2D ? 0 : (nd->op == LECNN_OP_AVGPOOL2D ? (((nd->groups >> 1) & 1u) ? 3 : 1) : 2);
                     uint32_t kh = nd->op == LECNN_OP_GLOBAL_AVGPOOL ? (uint32_t)in->shape[2] : nd->kernel_h;
                     uint32_t kw = nd->op == LECNN_OP_GLOBAL_AVGPOOL ? (uint32_t)in->shape[3] : nd->kernel_w;
                     uint32_t sh = nd->op == LECNN_OP_GLOBAL_AVGPOOL ? 1 : nd->stride_h;
                     uint32_t sw = nd->op == LECNN_OP_GLOBAL_AVGPOOL ? 1 : nd->stride_w;
                     int32_t ph = nd->op == LECNN_OP_GLOBAL_AVGPOOL ? 0 : nd->pad_h;
                     int32_t pw = nd->op == LECNN_OP_GLOBAL_AVGPOOL ? 0 : nd->pad_w;
-                    lecnn_status ds = vk_dispatch_pool(vk, srcb, dstb,
-                        (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
-                        (uint32_t)out->shape[2], (uint32_t)out->shape[3],
-                        kh, kw, sh, sw, ph, pw, (uint32_t)in->shape[0], mode);
+                    lecnn_status ds = nd->op == LECNN_OP_GLOBAL_AVGPOOL
+                        ? vk_dispatch_gap(vk, srcb, dstb, (uint32_t)in->shape[0], (uint32_t)in->shape[1],
+                                          (uint32_t)(in->shape[2] * in->shape[3]))
+                        : vk_dispatch_pool(vk, srcb, dstb,
+                            (uint32_t)in->shape[1], (uint32_t)in->shape[2], (uint32_t)in->shape[3],
+                            (uint32_t)out->shape[2], (uint32_t)out->shape[3],
+                            kh, kw, sh, sw, ph, pw, (uint32_t)in->shape[0], mode);
                     if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_out) vk_buffer_release(vk, scr_out);
@@ -656,6 +707,32 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
                     break;
                 }
+                case LECNN_OP_LAYERNORM_CH: {
+                    if (nd->weight == UINT32_MAX || nd->bias == UINT32_MAX) return LECNN_ERR_INVALID_ARGUMENT;
+                    vk_buffer* gbuf = upload_weight(vk, &graph->slots[nd->weight]);
+                    vk_buffer* bbuf = upload_weight(vk, &graph->slots[nd->bias]);
+                    if (!gbuf || !bbuf) return LECNN_ERR_BACKEND;
+                    vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
+                    vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
+                    if (in->dtype == LECNN_F16) {
+                        scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
+                        if (!scr_in || vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK) return LECNN_ERR_BACKEND;
+                        srcb = scr_in;
+                    }
+                    if (out->dtype == LECNN_F16) {
+                        scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
+                        if (!scr_out) return LECNN_ERR_BACKEND;
+                        dstb = scr_out;
+                    }
+                    lecnn_status ds = vk_dispatch_layernorm_ch(vk, srcb, gbuf, bbuf, dstb,
+                        (uint64_t)lecnn_tensor_numel(in), (uint32_t)in->shape[1],
+                        (uint32_t)(in->shape[2] * in->shape[3]), nd->alpha);
+                    if (ds == LECNN_OK && scr_out) ds = vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out));
+                    if (scr_in) vk_buffer_release(vk, scr_in);
+                    if (scr_out) vk_buffer_release(vk, scr_out);
+                    if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
+                    break;
+                }
                 case LECNN_OP_RESIZE: {
                     vk_buffer* scr_in = NULL; vk_buffer* scr_out = NULL;
                     vk_buffer* srcb = inbuf2; vk_buffer* dstb = outbuf;
@@ -676,6 +753,34 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     if (scr_in) vk_buffer_release(vk, scr_in);
                     if (scr_out) vk_buffer_release(vk, scr_out);
                     if (ds != LECNN_OK) return LECNN_ERR_BACKEND;
+                    break;
+                }
+                case LECNN_OP_SLICE_CH: {
+                    /* raw copy works for any dtype (byte-exact channel blocks) */
+                    size_t esz = lecnn_dtype_size(in->dtype);
+                    int64_t HW = in->shape[2] * in->shape[3];
+                    for (int64_t nn = 0; nn < in->shape[0]; nn++) {
+                        if (vk_copy_region(vk, outbuf, (size_t)(nn * (nd->kernel_w - nd->kernel_h) * HW) * esz,
+                                           inbuf2, (size_t)(nn * in->shape[1] + nd->kernel_h) * HW * esz,
+                                           (size_t)(nd->kernel_w - nd->kernel_h) * HW * esz) != LECNN_OK) return LECNN_ERR_BACKEND;
+                    }
+                    break;
+                }
+                case LECNN_OP_CHANNEL_SHUFFLE: {
+                    if (in->dtype == LECNN_F16) {
+                        vk_buffer* scr_in = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(in) * 4);
+                        vk_buffer* scr_out = vk_buffer_acquire(vk, (size_t)lecnn_tensor_numel(out) * 4);
+                        if (!scr_in || !scr_out ||
+                            vk_dispatch_convert_f16_to_f32(vk, inbuf2, scr_in, (uint64_t)lecnn_tensor_numel(in)) != LECNN_OK ||
+                            vk_dispatch_channel_shuffle(vk, scr_in, scr_out, (uint32_t)in->shape[0], (uint32_t)in->shape[1],
+                                (uint32_t)in->shape[2], (uint32_t)in->shape[3], nd->upscale) != LECNN_OK ||
+                            vk_dispatch_convert_f32_to_f16(vk, scr_out, outbuf, (uint64_t)lecnn_tensor_numel(out)) != LECNN_OK)
+                            return LECNN_ERR_BACKEND;
+                        vk_buffer_release(vk, scr_in); vk_buffer_release(vk, scr_out);
+                    } else {
+                        if (vk_dispatch_channel_shuffle(vk, inbuf2, outbuf, (uint32_t)in->shape[0], (uint32_t)in->shape[1],
+                            (uint32_t)in->shape[2], (uint32_t)in->shape[3], nd->upscale) != LECNN_OK) return LECNN_ERR_BACKEND;
+                    }
                     break;
                 }
                 case LECNN_OP_RESHAPE: {
@@ -790,7 +895,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                     memset(&fin, 0, sizeof(fin)); memset(&fw, 0, sizeof(fw)); memset(&fo, 0, sizeof(fo));
                     st = tensor_to_f32(in, &fin);
                     if (!st) st = tensor_to_f32(w, &fw);
-                    if (!st) st = lecnn_cpu_conv2d(&fin, &fw, b, &fo, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
+                    if (!st) st = lecnn_cpu_conv2d_dil(&fin, &fw, b, &fo, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
                     if (!st) {
                         if (out->dtype == LECNN_F16) {
                             st = lecnn_tensor_resize(out, fo.dims, fo.shape);
@@ -812,7 +917,7 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         if (!st) {
                             lecnn_dequantize_int4_per_channel((const uint8_t*)w->data, lecnn_tensor_numel(w),
                                                               (uint32_t)w->shape[0], w->scales, dw.data);
-                            st = lecnn_cpu_conv2d(cin, &dw, b, out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
+                            st = lecnn_cpu_conv2d_dil(cin, &dw, b, out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
                         }
                     }
                     free(dw.data); free(fin.data);
@@ -827,12 +932,12 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
                         if (!st) {
                             lecnn_dequantize_int8_per_channel((const int8_t*)w->data, lecnn_tensor_numel(w),
                                                               (uint32_t)w->shape[0], w->scales, dw.data);
-                            st = lecnn_cpu_conv2d(cin, &dw, b, out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
+                            st = lecnn_cpu_conv2d_dil(cin, &dw, b, out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
                         }
                     }
                     free(dw.data); free(fin.data);
                 } else {
-                    st = lecnn_cpu_conv2d(in, w, b, out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu);
+                    st = lecnn_cpu_conv2d_dil(in, w, b, out, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, nd->groups, nd->relu, nd->kernel_h ? nd->kernel_h : 1, nd->kernel_w ? nd->kernel_w : 1);
                 }
                 break;
             }
@@ -843,11 +948,28 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
             }
             case LECNN_OP_CLAMP: st = lecnn_cpu_clamp(in, out, nd->alpha, nd->beta); break;
             case LECNN_OP_PIXELSHUFFLE: st = lecnn_cpu_pixelshuffle(in, out, nd->upscale); break;
-            case LECNN_OP_ADD: st = lecnn_cpu_add(in, &graph->slots[nd->inputs[1]], out); break;
-            case LECNN_OP_MUL: st = lecnn_cpu_mul(in, &graph->slots[nd->inputs[1]], out); break;
-            case LECNN_OP_SUB: st = lecnn_cpu_sub(in, &graph->slots[nd->inputs[1]], out); break;
-            case LECNN_OP_DIV: st = lecnn_cpu_div(in, &graph->slots[nd->inputs[1]], out); break;
+            case LECNN_OP_ADD: case LECNN_OP_MUL: case LECNN_OP_SUB: case LECNN_OP_DIV: {
+                const lecnn_tensor* b2 = &graph->slots[nd->inputs[1]];
+                int same = in->dims == b2->dims && memcmp(in->shape, b2->shape, (size_t)in->dims * sizeof(int64_t)) == 0;
+                if (same) {
+                    st = nd->op == LECNN_OP_ADD ? lecnn_cpu_add(in, b2, out)
+                       : nd->op == LECNN_OP_MUL ? lecnn_cpu_mul(in, b2, out)
+                       : nd->op == LECNN_OP_SUB ? lecnn_cpu_sub(in, b2, out)
+                       : lecnn_cpu_div(in, b2, out);
+                } else {
+                    int md = nd->op == LECNN_OP_ADD ? 0 : nd->op == LECNN_OP_MUL ? 1 : nd->op == LECNN_OP_SUB ? 2 : 3;
+                    st = lecnn_cpu_binary_bcast(in, b2, out, md);
+                }
+                break;
+            }
             case LECNN_OP_ERF: st = lecnn_cpu_act(in, out, 6); break;
+            case LECNN_OP_SOFTPLUS: st = lecnn_cpu_act(in, out, 7); break;
+            case LECNN_OP_LAYERNORM_CH: {
+                const lecnn_tensor* gm = &graph->slots[nd->weight];
+                const lecnn_tensor* bt2 = &graph->slots[nd->bias];
+                st = lecnn_cpu_layernorm_ch(in, gm->data, bt2->data, nd->alpha, out);
+                break;
+            }
             case LECNN_OP_CONCAT: st = lecnn_cpu_concat(in, &graph->slots[nd->inputs[1]], out); break;
             case LECNN_OP_SIGMOID: st = lecnn_cpu_act(in, out, 0); break;
             case LECNN_OP_SILU: st = lecnn_cpu_act(in, out, 1); break;
@@ -855,9 +977,11 @@ static lecnn_status graph_execute_impl(lecnn_context* ctx, lecnn_graph* graph, i
             case LECNN_OP_MISH: st = lecnn_cpu_act(in, out, 3); break;
             case LECNN_OP_TANH: st = lecnn_cpu_act(in, out, 4); break;
             case LECNN_OP_HARDSWISH: st = lecnn_cpu_act(in, out, 5); break;
-            case LECNN_OP_MAXPOOL2D: st = lecnn_cpu_pool2d(in, out, nd->kernel_h, nd->kernel_w, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, 1, (int)nd->groups); break;
-            case LECNN_OP_AVGPOOL2D: st = lecnn_cpu_pool2d(in, out, nd->kernel_h, nd->kernel_w, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, 0, (int)nd->groups); break;
+            case LECNN_OP_MAXPOOL2D: st = lecnn_cpu_pool2d(in, out, nd->kernel_h, nd->kernel_w, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, 1, (int)(nd->groups & 1u), 0); break;
+            case LECNN_OP_AVGPOOL2D: st = lecnn_cpu_pool2d(in, out, nd->kernel_h, nd->kernel_w, nd->stride_h, nd->stride_w, nd->pad_h, nd->pad_w, 0, (int)(nd->groups & 1u), (int)((nd->groups >> 1) & 1u)); break;
             case LECNN_OP_GLOBAL_AVGPOOL: st = lecnn_cpu_global_avgpool(in, out); break;
+            case LECNN_OP_SLICE_CH: st = lecnn_cpu_slice_ch(in, out, nd->kernel_h, nd->kernel_w); break;
+            case LECNN_OP_CHANNEL_SHUFFLE: st = lecnn_cpu_channel_shuffle(in, out, nd->upscale); break;
             case LECNN_OP_SOFTMAX_CH: st = lecnn_cpu_softmax_ch(in, out); break;
             case LECNN_OP_CHANNEL_AFFINE: {
                 const lecnn_tensor* sc = &graph->slots[nd->weight];

@@ -11,6 +11,7 @@ float f(uint mode, float x) {
     if (mode == 3u) return x * tanh(log(1.0 + exp(x)));
     if (mode == 4u) return tanh(x);
     if (mode == 5u) { float h = x < -3.0 ? 0.0 : (x > 3.0 ? 1.0 : x * (1.0 / 6.0) + 0.5); return x * h; } /* hardswish */
+    if (mode == 7u) return x > 20.0 ? x : log(1.0 + exp(x)); /* softplus */
     /* mode 6: erf via Abramowitz-Stegun 7.1.26 (|eps| <= 1.5e-7); CPU oracle uses erff() */
     float ax = abs(x);
     float t = 1.0 / (1.0 + 0.3275911 * ax);

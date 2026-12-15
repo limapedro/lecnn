@@ -22,5 +22,627 @@
   "lecnn_sum": 35.966834,
   "sum_rel_err": 3.318026954556215e-07,
   "match": true
+ },
+ {
+  "name": "resnet50",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 6.30774000310339,
+  "torch_sum": 552.9138828144642,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 17.662,
+  "lecnn_gpu_ms": 16.914,
+  "lecnn_sum": 552.91427,
+  "sum_rel_err": 7.002637261656854e-07,
+  "match": true
+ },
+ {
+  "name": "wide_resnet50_2",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 7.752140000229701,
+  "torch_sum": 39.852409332059324,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 37.742,
+  "lecnn_gpu_ms": 36.895,
+  "lecnn_sum": 39.852868,
+  "sum_rel_err": 1.150916464937752e-05,
+  "match": true
+ },
+ {
+  "name": "mobilenet_v2",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 5.698220001067966,
+  "torch_sum": 2.522805227288087e-08,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 4.44,
+  "lecnn_gpu_ms": 3.499,
+  "lecnn_sum": 2.5228055e-08,
+  "sum_rel_err": 2.727119128823762e-15,
+  "match": true
+ },
+ {
+  "name": "vgg16_bn",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 6.680680002318695,
+  "torch_sum": 1.1149585053026385,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 27.285,
+  "lecnn_gpu_ms": 26.196,
+  "lecnn_sum": 1.1149559,
+  "sum_rel_err": 2.3366812541665377e-06,
+  "match": true
+ },
+ {
+  "name": "squeezenet1_1",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 2.3923000029753894,
+  "torch_sum": 72.23476138163915,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 2.618,
+  "lecnn_gpu_ms": 2.002,
+  "lecnn_sum": 72.234763,
+  "sum_rel_err": 2.2404183583500333e-08,
+  "match": true
+ },
+ {
+  "name": "googlenet",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 6.393000000389293,
+  "torch_sum": 0.8152978308498859,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 10.57,
+  "lecnn_gpu_ms": 9.479,
+  "lecnn_sum": 0.81529783,
+  "sum_rel_err": 8.498859394023839e-10,
+  "match": true
+ },
+ {
+  "name": "alexnet",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 2.438300003996119,
+  "torch_sum": -0.14235929908318212,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 8.792,
+  "lecnn_gpu_ms": 7.943,
+  "lecnn_sum": -0.14235872,
+  "sum_rel_err": 5.790831821284037e-07,
+  "match": true
+ },
+ {
+  "name": "espcn_x4",
+  "task": "super-resolution",
+  "input": [
+   1,
+   3,
+   128,
+   128
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 0.47011999995447695,
+  "torch_sum": -1737.2401667681988,
+  "torch_shape": [
+   1,
+   3,
+   512,
+   512
+  ],
+  "lecnn_wall_ms": 2.252,
+  "lecnn_gpu_ms": 0.559,
+  "lecnn_sum": -1737.24,
+  "sum_rel_err": 9.59960528278682e-08,
+  "match": true
+ },
+ {
+  "name": "srcnn",
+  "task": "super-resolution",
+  "input": [
+   1,
+   3,
+   128,
+   128
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 0.4238600027747452,
+  "torch_sum": -847.3779485663399,
+  "torch_shape": [
+   1,
+   3,
+   128,
+   128
+  ],
+  "lecnn_wall_ms": 1.714,
+  "lecnn_gpu_ms": 0.932,
+  "lecnn_sum": -847.37787,
+  "sum_rel_err": 9.27169983748702e-08,
+  "match": true
+ },
+ {
+  "name": "edsr_lite",
+  "task": "super-resolution",
+  "input": [
+   1,
+   3,
+   128,
+   128
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 0.9242400003131479,
+  "torch_sum": 4507.793488926254,
+  "torch_shape": [
+   1,
+   3,
+   512,
+   512
+  ],
+  "lecnn_wall_ms": 2.927,
+  "lecnn_gpu_ms": 1.345,
+  "lecnn_sum": 4507.7951,
+  "sum_rel_err": 3.5739741627914035e-07,
+  "match": true
+ },
+ {
+  "name": "esrgan_g",
+  "task": "super-resolution",
+  "input": [
+   1,
+   3,
+   128,
+   128
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 20.263180002802983,
+  "torch_sum": -12172.148562650487,
+  "torch_shape": [
+   1,
+   3,
+   512,
+   512
+  ],
+  "lecnn_wall_ms": 154.243,
+  "lecnn_gpu_ms": 152.374,
+  "lecnn_sum": -12172.146,
+  "sum_rel_err": 2.1053394751651438e-07,
+  "match": true
+ },
+ {
+  "name": "dncnn",
+  "task": "restoration",
+  "input": [
+   1,
+   3,
+   128,
+   128
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 0.8961000014096498,
+  "torch_sum": -2722.84013489075,
+  "torch_shape": [
+   1,
+   3,
+   128,
+   128
+  ],
+  "lecnn_wall_ms": 1.23,
+  "lecnn_gpu_ms": 0.64,
+  "lecnn_sum": -2722.8394,
+  "sum_rel_err": 2.6989860359122663e-07,
+  "match": true
+ },
+ {
+  "name": "fast_style",
+  "task": "style-transfer",
+  "input": [
+   1,
+   3,
+   256,
+   256
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 38.160240004071966,
+  "torch_sum": -8724.260155256547,
+  "torch_shape": [
+   1,
+   3,
+   1024,
+   1024
+  ],
+  "lecnn_wall_ms": 84.649,
+  "lecnn_gpu_ms": 79.95,
+  "lecnn_sum": -8724.263,
+  "sum_rel_err": 3.2607274469541316e-07,
+  "match": true
+ },
+ {
+  "name": "mobilenet_v3_small",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 5.987060000188649,
+  "torch_sum": -7.166151630067408e-09,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 3.521,
+  "lecnn_gpu_ms": 2.257,
+  "lecnn_sum": -7.1661572e-09,
+  "sum_rel_err": 5.569932592015025e-15,
+  "match": true
+ },
+ {
+  "name": "efficientnet_b0",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 10.1251800020691,
+  "torch_sum": -1.881835913699986e-13,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 9.519,
+  "lecnn_gpu_ms": 8.086,
+  "lecnn_sum": -1.8818328e-13,
+  "sum_rel_err": 3.113699985855221e-19,
+  "match": true
+ },
+ {
+  "name": "regnet_y_400mf",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 8.629399997880682,
+  "torch_sum": 0.2591449062687161,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 6.193,
+  "lecnn_gpu_ms": 5.009,
+  "lecnn_sum": 0.25914497,
+  "sum_rel_err": 6.373128386139015e-08,
+  "match": true
+ },
+ {
+  "name": "densenet121",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 14.462619996629655,
+  "torch_sum": -6.804754467273597,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 53.849,
+  "lecnn_gpu_ms": 40.885,
+  "lecnn_sum": -6.8047655,
+  "sum_rel_err": 1.6213261560913784e-06,
+  "match": true
+ },
+ {
+  "name": "mnasnet0_5",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 5.2296799956820905,
+  "torch_sum": 1.0364824027261042e-06,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 2.87,
+  "lecnn_gpu_ms": 1.936,
+  "lecnn_sum": 1.0364826e-06,
+  "sum_rel_err": 1.9727389570025364e-13,
+  "match": true
+ },
+ {
+  "name": "yolov5_tiny",
+  "task": "detection",
+  "input": [
+   1,
+   3,
+   256,
+   256
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 1.0911600023973733,
+  "torch_sum": -724.3096411756705,
+  "torch_shape": [
+   1,
+   75,
+   32,
+   32
+  ],
+  "lecnn_wall_ms": 1.529,
+  "lecnn_gpu_ms": 0.755,
+  "lecnn_sum": -724.30964,
+  "sum_rel_err": 1.623160230915811e-09,
+  "match": true
+ },
+ {
+  "name": "fcn_resnet50",
+  "task": "segmentation",
+  "input": [
+   1,
+   3,
+   256,
+   256
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 250.13464000076058,
+  "torch_sum": 799819.463476594,
+  "torch_shape": [
+   1,
+   21,
+   256,
+   256
+  ],
+  "lecnn_wall_ms": 42.158,
+  "lecnn_gpu_ms": 31.984,
+  "lecnn_sum": 799819.72,
+  "sum_rel_err": 3.207266361106094e-07,
+  "match": true
+ },
+ {
+  "name": "shufflenet_v2_x1_0",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 7.070979999843985,
+  "torch_sum": -0.29679159387342224,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 3.254,
+  "lecnn_gpu_ms": 2.18,
+  "lecnn_sum": -0.29679211,
+  "sum_rel_err": 5.16126577754239e-07,
+  "match": true
+ },
+ {
+  "name": "deeplabv3_resnet50",
+  "task": "segmentation",
+  "input": [
+   1,
+   3,
+   256,
+   256
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 435.4081799974665,
+  "torch_sum": 153418.48406934104,
+  "torch_shape": [
+   1,
+   21,
+   256,
+   256
+  ],
+  "lecnn_wall_ms": 53.878,
+  "lecnn_gpu_ms": 43.605,
+  "lecnn_sum": 153418.37,
+  "sum_rel_err": 7.435175867730325e-07,
+  "match": true
+ },
+ {
+  "name": "lraspp_mobilenet_v3_large",
+  "task": "segmentation",
+  "input": [
+   1,
+   3,
+   256,
+   256
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 8.065840002382174,
+  "torch_sum": -55415.676204339135,
+  "torch_shape": [
+   1,
+   21,
+   256,
+   256
+  ],
+  "lecnn_wall_ms": 8.479,
+  "lecnn_gpu_ms": 5.04,
+  "lecnn_sum": -55415.676,
+  "sum_rel_err": 3.687388658916566e-09,
+  "match": true
+ },
+ {
+  "name": "convnext_tiny",
+  "task": "classification",
+  "input": [
+   1,
+   3,
+   224,
+   224
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 12.413399998331442,
+  "torch_sum": 27.28157792123966,
+  "torch_shape": [
+   1,
+   1000
+  ],
+  "lecnn_wall_ms": 27.876,
+  "lecnn_gpu_ms": 23.139,
+  "lecnn_sum": 27.281554,
+  "sum_rel_err": 8.768275694459271e-07,
+  "match": true
+ },
+ {
+  "name": "unet_small",
+  "task": "segmentation",
+  "input": [
+   1,
+   3,
+   256,
+   256
+  ],
+  "export": "ok",
+  "convert": "ok",
+  "status": "ok",
+  "torch_ms": 2.6598800031933933,
+  "torch_sum": -8927.40883820504,
+  "torch_shape": [
+   1,
+   3,
+   256,
+   256
+  ],
+  "lecnn_wall_ms": 6.492,
+  "lecnn_gpu_ms": 5.515,
+  "lecnn_sum": -8927.4089,
+  "sum_rel_err": 6.921936922204577e-09,
+  "match": true
  }
 ]

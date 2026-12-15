@@ -4,6 +4,7 @@
 #include <string.h>
 #include "conv_comp_spv.h"
 #include "conv_tiled_comp_spv.h"
+#include "conv_dil_comp_spv.h"
 #include "conv_tiled_f16_comp_spv.h"
 #include "conv_f16_direct_comp_spv.h"
 #include "conv_int4_comp_spv.h"
@@ -38,6 +39,12 @@
 #include "linear_comp_spv.h"
 #include "sub_comp_spv.h"
 #include "div_comp_spv.h"
+#include "binary_bcast_comp_spv.h"
+#include "slice_ch_comp_spv.h"
+#include "channel_shuffle_comp_spv.h"
+#include "elementwise4_comp_spv.h"
+#include "gap_reduce_comp_spv.h"
+#include "layernorm_ch_comp_spv.h"
 #include "convert_f32_to_f16_comp_spv.h"
 #include "convert_f16_to_f32_comp_spv.h"
 #include "gradw_gemm_f16_tiled64_comp_spv.h"
@@ -65,7 +72,7 @@ struct vk_ctx {
     VkCommandPool cmd_pool;
     VkDescriptorPool desc_pool;
     VkPipelineCache pipe_cache;
-    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradw_w32, pipe_gradx, pipe_gradx_w32, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias, pipe_act, pipe_pool, pipe_softmax, pipe_caffine, pipe_resize, pipe_transpose, pipe_linear, pipe_sub, pipe_div;
+    VkPipeline pipe_conv, pipe_conv_tiled, pipe_conv_dil, pipe_conv_tiled_f16, pipe_conv_f16_direct, pipe_conv_int4, pipe_gemm_coop, pipe_gemm_coop_tiled, pipe_gemm_coop_tiled64, pipe_gemm_coop_k128, pipe_gemm_bn128, pipe_gemm_tile128, pipe_gemm_int4, pipe_conv_gemm_f16, pipe_conv_gemm_f16_w32, pipe_conv_gemm_int4, pipe_conv_gemm_int4_w32, pipe_conv_gemm_int8, pipe_conv_gemm_int8_w32, pipe_sgemm, pipe_sgemm128, pipe_gradw, pipe_gradw_w32, pipe_gradx, pipe_gradx_w32, pipe_col2im, pipe_gbias, pipe_dequant, pipe_convert32, pipe_convert16, pipe_ps, pipe_relu, pipe_add, pipe_mul, pipe_clamp, pipe_bias, pipe_act, pipe_pool, pipe_softmax, pipe_caffine, pipe_resize, pipe_transpose, pipe_linear, pipe_sub, pipe_div, pipe_bbcast, pipe_slice_ch, pipe_chshuffle, pipe_ew4, pipe_gap, pipe_ln;
     int has_coop_matrix;
     int has_subgroup_size_control;
     int force_wave32_ok; /* driver allows requiredSubgroupSize=32 for compute */
@@ -725,6 +732,20 @@ lecnn_status vk_dispatch_conv(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer*
     return dispatch(c, c->pipe_conv, in, w, bias, out, NULL, &p, sizeof(p),
                     (wout + 15) / 16, (hout + 7) / 8, n * (cout / ocb));
 }
+typedef struct { uint32_t n, cin, h, w, cout, kh, kw, sh, sw; int32_t ph, pw; uint32_t relu; uint32_t groups; uint32_t ocb; uint32_t dil_h, dil_w; } conv_dil_push_t;
+lecnn_status vk_dispatch_conv_dil(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
+                                 uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
+                                 uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw,
+                                 uint32_t relu, uint32_t groups, uint32_t dil_h, uint32_t dil_w) {
+    if (!c->pipe_conv_dil) return LECNN_ERR_UNSUPPORTED;
+    uint32_t grp = groups ? groups : 1;
+    uint32_t ocb = (grp == 1 && cout % 4 == 0) ? 4 : 1;
+    conv_dil_push_t p = { n, cin, h, wd, cout, kh, kw, sh, sw, ph, pw, relu, grp, ocb, dil_h, dil_w };
+    uint32_t hout = (h + 2u * (uint32_t)ph - ((kh - 1) * dil_h + 1)) / sh + 1;
+    uint32_t wout = (wd + 2u * (uint32_t)pw - ((kw - 1) * dil_w + 1)) / sw + 1;
+    return dispatch(c, c->pipe_conv_dil, in, w, bias, out, NULL, &p, sizeof(p),
+                    (wout + 15) / 16, (hout + 7) / 8, n * (cout / ocb));
+}
 lecnn_status vk_dispatch_conv_tiled_f16(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
                                         uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
                                         uint32_t kh, uint32_t kw, int32_t ph, int32_t pw, uint32_t relu) {
@@ -916,19 +937,46 @@ lecnn_status vk_dispatch_pixelshuffle(vk_ctx* c, vk_buffer* in, vk_buffer* out, 
     return dispatch(c, c->pipe_ps, in, NULL, NULL, out, NULL, &p, sizeof(p),
                     ((w * r + 7) / 8), ((h * r + 7) / 8), n * cout);
 }
+typedef struct { uint32_t count4; uint32_t mode; float alpha; float beta; } ew4_push_t;
+lecnn_status vk_dispatch_ew4(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count, uint32_t mode, float alpha, float beta) {
+    if (!c->pipe_ew4 || (count & 3)) return LECNN_ERR_UNSUPPORTED;
+    ew4_push_t p = { (uint32_t)(count / 4), mode, alpha, beta };
+    return dispatch(c, c->pipe_ew4, a, b ? b : a, NULL, out, NULL, &p, sizeof(p), (uint32_t)(((count / 4) + 255) / 256), 1, 1);
+}
+typedef struct { uint32_t cin; uint32_t hw; } gap_push_t;
+lecnn_status vk_dispatch_gap(vk_ctx* c, vk_buffer* in, vk_buffer* out, uint32_t n, uint32_t cin, uint32_t hw) {
+    if (!c->pipe_gap) return LECNN_ERR_UNSUPPORTED;
+    gap_push_t p = { cin, hw };
+    return dispatch(c, c->pipe_gap, in, NULL, NULL, out, NULL, &p, sizeof(p), 1, 1, n * cin);
+}
+typedef struct { uint32_t count; uint32_t cin; uint32_t hw; float eps; } ln_push_t;
+lecnn_status vk_dispatch_layernorm_ch(vk_ctx* c, vk_buffer* in, vk_buffer* gamma, vk_buffer* beta, vk_buffer* out,
+                                      uint64_t count, uint32_t cin, uint32_t hw, float eps) {
+    if (!c->pipe_ln) return LECNN_ERR_UNSUPPORTED;
+    ln_push_t p = { (uint32_t)count, cin, hw, eps };
+    return dispatch(c, c->pipe_ln, in, gamma, beta, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+}
 lecnn_status vk_dispatch_relu(vk_ctx* c, vk_buffer* buf, uint64_t count, float alpha) {
+    lecnn_status st = vk_dispatch_ew4(c, buf, NULL, buf, count, alpha == 0.0f ? 4 : 5, alpha, 0.0f);
+    if (st != LECNN_ERR_UNSUPPORTED) return st;
     relu_push_t p = { (uint32_t)count, alpha };
     return dispatch(c, c->pipe_relu, buf, NULL, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
 lecnn_status vk_dispatch_add(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count) {
+    lecnn_status st = vk_dispatch_ew4(c, a, b, out, count, 0, 0.0f, 0.0f);
+    if (st != LECNN_ERR_UNSUPPORTED) return st;
     add_push_t p = { (uint32_t)count };
     return dispatch(c, c->pipe_add, a, b, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
 lecnn_status vk_dispatch_mul(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count) {
+    lecnn_status st = vk_dispatch_ew4(c, a, b, out, count, 1, 0.0f, 0.0f);
+    if (st != LECNN_ERR_UNSUPPORTED) return st;
     add_push_t p = { (uint32_t)count };
     return dispatch(c, c->pipe_mul, a, b, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
 lecnn_status vk_dispatch_clamp(vk_ctx* c, vk_buffer* buf, uint64_t count, float lo, float hi) {
+    lecnn_status st = vk_dispatch_ew4(c, buf, NULL, buf, count, 6, lo, hi);
+    if (st != LECNN_ERR_UNSUPPORTED) return st;
     clamp_push_t p = { (uint32_t)count, lo, hi };
     return dispatch(c, c->pipe_clamp, buf, NULL, NULL, NULL, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
@@ -940,16 +988,50 @@ typedef struct { uint32_t cin, hin, win, hout, wout, mode; } resize_push_t;
 typedef struct { uint32_t count; uint32_t i0, i1, i2, i3; uint32_t p0, p1, p2, p3; } transpose_push_t;
 typedef struct { uint32_t bsz, m, k; int32_t has_bias; } linear_push_t;
 lecnn_status vk_dispatch_sub(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count) {
+    lecnn_status st = vk_dispatch_ew4(c, a, b, out, count, 2, 0.0f, 0.0f);
+    if (st != LECNN_ERR_UNSUPPORTED) return st;
     if (!c->pipe_sub) return LECNN_ERR_UNSUPPORTED;
     add_push_t p = { (uint32_t)count };
     return dispatch(c, c->pipe_sub, a, b, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
 lecnn_status vk_dispatch_div(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count) {
+    lecnn_status st = vk_dispatch_ew4(c, a, b, out, count, 3, 0.0f, 0.0f);
+    if (st != LECNN_ERR_UNSUPPORTED) return st;
     if (!c->pipe_div) return LECNN_ERR_UNSUPPORTED;
     add_push_t p = { (uint32_t)count };
     return dispatch(c, c->pipe_div, a, b, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
 }
+typedef struct { uint32_t count; uint32_t mode; uint32_t on, oc, oh, ow; uint32_t an, ac, ah, aw; uint32_t bn, bc, bh, bw; } bbcast_push_t;
+lecnn_status vk_dispatch_binary_bcast(vk_ctx* c, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint32_t mode,
+                                      const int64_t* ashape, int32_t adims, const int64_t* bshape, int32_t bdims,
+                                      const int64_t* oshape, int32_t odims) {
+    if (!c->pipe_bbcast) return LECNN_ERR_UNSUPPORTED;
+    uint32_t A[4] = {1, 1, 1, 1}, B[4] = {1, 1, 1, 1}, O[4] = {1, 1, 1, 1};
+    for (int k = 0; k < adims; k++) A[4 - adims + k] = (uint32_t)ashape[k];
+    for (int k = 0; k < bdims; k++) B[4 - bdims + k] = (uint32_t)bshape[k];
+    for (int k = 0; k < odims; k++) O[4 - odims + k] = (uint32_t)oshape[k];
+    uint64_t count = (uint64_t)O[0] * O[1] * O[2] * O[3];
+    bbcast_push_t p = { (uint32_t)count, mode, O[0], O[1], O[2], O[3], A[0], A[1], A[2], A[3], B[0], B[1], B[2], B[3] };
+    return dispatch(c, c->pipe_bbcast, a, b, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
+}
+typedef struct { uint32_t cin, h, w, cout, c0; } slice_push_t;
+typedef struct { uint32_t n, c, h, w, g; } chshuffle_push_t;
+lecnn_status vk_dispatch_slice_ch(vk_ctx* c, vk_buffer* in, vk_buffer* out,
+                                  uint32_t n, uint32_t cin, uint32_t h, uint32_t w, uint32_t cout, uint32_t c0) {
+    if (!c->pipe_slice_ch) return LECNN_ERR_UNSUPPORTED;
+    slice_push_t p = { cin, h, w, cout, c0 };
+    return dispatch(c, c->pipe_slice_ch, in, NULL, NULL, out, NULL, &p, sizeof(p), (w + 7) / 8, (h + 7) / 8, n * cout);
+}
+lecnn_status vk_dispatch_channel_shuffle(vk_ctx* c, vk_buffer* in, vk_buffer* out,
+                                         uint32_t n, uint32_t channels, uint32_t h, uint32_t w, uint32_t g) {
+    if (!c->pipe_chshuffle) return LECNN_ERR_UNSUPPORTED;
+    chshuffle_push_t p = { n, channels, h, w, g };
+    return dispatch(c, c->pipe_chshuffle, in, NULL, NULL, out, NULL, &p, sizeof(p), (w + 7) / 8, (h + 7) / 8, n * channels);
+}
 lecnn_status vk_dispatch_act(vk_ctx* c, vk_buffer* in, vk_buffer* out, uint64_t count, uint32_t mode) {
+    /* act modes 0..7 (sigmoid,spin...) map to ew4 modes 10..17 */
+    lecnn_status st = vk_dispatch_ew4(c, in, NULL, out, count, 10 + mode, 0.0f, 0.0f);
+    if (st != LECNN_ERR_UNSUPPORTED) return st;
     if (!c->pipe_act) return LECNN_ERR_UNSUPPORTED;
     act_push_t p = { (uint32_t)count, mode };
     return dispatch(c, c->pipe_act, in, NULL, NULL, out, NULL, &p, sizeof(p), (uint32_t)((count + 255) / 256), 1, 1);
@@ -1150,7 +1232,7 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     VkDescriptorSetLayoutCreateInfo dslci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     dslci.bindingCount = 5; dslci.pBindings = binds;
     if (vkCreateDescriptorSetLayout(c->device, &dslci, NULL, &g_set_layout) != VK_SUCCESS) { vk_destroy_ctx(c); return NULL; }
-    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(conv_push_t) };
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 128 }; /* >= largest push struct (conv_dil 64B); 128 is spec-guaranteed */
     VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     plci.setLayoutCount = 1; plci.pSetLayouts = &g_set_layout;
     plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
@@ -1159,6 +1241,7 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     vkCreatePipelineCache(c->device, &cci, NULL, &c->pipe_cache);
     c->pipe_conv = make_pipeline(c, conv_comp_spv, sizeof(conv_comp_spv) / 4);
     c->pipe_conv_tiled = make_pipeline(c, conv_tiled_comp_spv, sizeof(conv_tiled_comp_spv) / 4);
+    c->pipe_conv_dil = make_pipeline(c, conv_dil_comp_spv, sizeof(conv_dil_comp_spv) / 4);
     c->pipe_sgemm = make_pipeline(c, sgemm_conv_tiled64_comp_spv, sizeof(sgemm_conv_tiled64_comp_spv) / 4);
     c->pipe_sgemm128 = make_pipeline(c, sgemm_conv_tiled128_comp_spv, sizeof(sgemm_conv_tiled128_comp_spv) / 4);
     if (has_fp16) c->pipe_conv_tiled_f16 = make_pipeline(c, conv_tiled_f16_comp_spv, sizeof(conv_tiled_f16_comp_spv) / 4);
@@ -1189,6 +1272,12 @@ vk_ctx* vk_create_ctx(char* name_out, size_t name_cap) {
     c->pipe_linear = make_pipeline(c, linear_comp_spv, sizeof(linear_comp_spv) / 4);
     c->pipe_sub = make_pipeline(c, sub_comp_spv, sizeof(sub_comp_spv) / 4);
     c->pipe_div = make_pipeline(c, div_comp_spv, sizeof(div_comp_spv) / 4);
+    c->pipe_bbcast = make_pipeline(c, binary_bcast_comp_spv, sizeof(binary_bcast_comp_spv) / 4);
+    c->pipe_slice_ch = make_pipeline(c, slice_ch_comp_spv, sizeof(slice_ch_comp_spv) / 4);
+    c->pipe_chshuffle = make_pipeline(c, channel_shuffle_comp_spv, sizeof(channel_shuffle_comp_spv) / 4);
+    c->pipe_ew4 = make_pipeline(c, elementwise4_comp_spv, sizeof(elementwise4_comp_spv) / 4);
+    c->pipe_gap = make_pipeline(c, gap_reduce_comp_spv, sizeof(gap_reduce_comp_spv) / 4);
+    c->pipe_ln = make_pipeline(c, layernorm_ch_comp_spv, sizeof(layernorm_ch_comp_spv) / 4);
     if (has_coop) c->pipe_gemm_int4 = make_pipeline(c, gemm_int4_coop_tiled64_comp_spv, sizeof(gemm_int4_coop_tiled64_comp_spv) / 4);
     if (has_coop && has_fp16) c->pipe_conv_gemm_f16 = make_pipeline(c, gemm_conv_f16_tiled64_comp_spv, sizeof(gemm_conv_f16_tiled64_comp_spv) / 4);
     if (has_coop && has_fp16 && c->force_wave32_ok) c->pipe_conv_gemm_f16_w32 = make_pipeline_ss(c, gemm_conv_f16_w32_comp_spv, sizeof(gemm_conv_f16_w32_comp_spv) / 4, 32);
@@ -1235,6 +1324,7 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->time_pool) vkDestroyQueryPool(c->device, c->time_pool, NULL);
     if (c->pipe_conv) vkDestroyPipeline(c->device, c->pipe_conv, NULL);
     if (c->pipe_conv_tiled) vkDestroyPipeline(c->device, c->pipe_conv_tiled, NULL);
+    if (c->pipe_conv_dil) vkDestroyPipeline(c->device, c->pipe_conv_dil, NULL);
     if (c->pipe_sgemm) vkDestroyPipeline(c->device, c->pipe_sgemm, NULL);
     if (c->pipe_sgemm128) vkDestroyPipeline(c->device, c->pipe_sgemm128, NULL);
     if (c->pipe_conv_tiled_f16) vkDestroyPipeline(c->device, c->pipe_conv_tiled_f16, NULL);
@@ -1261,6 +1351,12 @@ void vk_destroy_ctx(vk_ctx* c) {
     if (c->pipe_linear) vkDestroyPipeline(c->device, c->pipe_linear, NULL);
     if (c->pipe_sub) vkDestroyPipeline(c->device, c->pipe_sub, NULL);
     if (c->pipe_div) vkDestroyPipeline(c->device, c->pipe_div, NULL);
+    if (c->pipe_bbcast) vkDestroyPipeline(c->device, c->pipe_bbcast, NULL);
+    if (c->pipe_slice_ch) vkDestroyPipeline(c->device, c->pipe_slice_ch, NULL);
+    if (c->pipe_chshuffle) vkDestroyPipeline(c->device, c->pipe_chshuffle, NULL);
+    if (c->pipe_ew4) vkDestroyPipeline(c->device, c->pipe_ew4, NULL);
+    if (c->pipe_gap) vkDestroyPipeline(c->device, c->pipe_gap, NULL);
+    if (c->pipe_ln) vkDestroyPipeline(c->device, c->pipe_ln, NULL);
     if (c->pipe_gemm_int4) vkDestroyPipeline(c->device, c->pipe_gemm_int4, NULL);
     if (c->pipe_conv_gemm_f16) vkDestroyPipeline(c->device, c->pipe_conv_gemm_f16, NULL);
     if (c->pipe_conv_gemm_f16_w32) vkDestroyPipeline(c->device, c->pipe_conv_gemm_f16_w32, NULL);

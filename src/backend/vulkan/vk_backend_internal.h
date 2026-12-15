@@ -31,6 +31,10 @@ lecnn_status vk_dispatch_conv(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffe
                               vk_buffer* out, uint32_t n, uint32_t cin, uint32_t h, uint32_t wd,
                               uint32_t cout, uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw,
                               int32_t ph, int32_t pw, uint32_t relu, uint32_t groups);
+lecnn_status vk_dispatch_conv_dil(vk_ctx* ctx, vk_buffer* in, vk_buffer* w, vk_buffer* bias, vk_buffer* out,
+                                 uint32_t n, uint32_t cin, uint32_t h, uint32_t wd, uint32_t cout,
+                                 uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw, int32_t ph, int32_t pw,
+                                 uint32_t relu, uint32_t groups, uint32_t dil_h, uint32_t dil_w);
 /* Tiled FP16-input direct conv (dense stride-1): in/w are FP16 buffers,
  * bias+output FP32. Returns UNSUPPORTED when the coop/GEMM prerequisites
  * (shaderFloat16 feature) are absent — pipeline is null then. */
@@ -62,6 +66,17 @@ lecnn_status vk_dispatch_mul(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer*
 lecnn_status vk_dispatch_clamp(vk_ctx* ctx, vk_buffer* buf, uint64_t count, float lo, float hi);
 lecnn_status vk_dispatch_sub(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count);
 lecnn_status vk_dispatch_div(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count);
+lecnn_status vk_dispatch_ew4(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint64_t count, uint32_t mode, float alpha, float beta);
+lecnn_status vk_dispatch_gap(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint32_t n, uint32_t cin, uint32_t hw);
+lecnn_status vk_dispatch_layernorm_ch(vk_ctx* ctx, vk_buffer* in, vk_buffer* gamma, vk_buffer* beta, vk_buffer* out,
+                                      uint64_t count, uint32_t cin, uint32_t hw, float eps);
+lecnn_status vk_dispatch_binary_bcast(vk_ctx* ctx, vk_buffer* a, vk_buffer* b, vk_buffer* out, uint32_t mode,
+                                      const int64_t* ashape, int32_t adims, const int64_t* bshape, int32_t bdims,
+                                      const int64_t* oshape, int32_t odims);
+lecnn_status vk_dispatch_slice_ch(vk_ctx* ctx, vk_buffer* in, vk_buffer* out,
+                                  uint32_t n, uint32_t cin, uint32_t h, uint32_t w, uint32_t cout, uint32_t c0);
+lecnn_status vk_dispatch_channel_shuffle(vk_ctx* ctx, vk_buffer* in, vk_buffer* out,
+                                         uint32_t n, uint32_t channels, uint32_t h, uint32_t w, uint32_t g);
 lecnn_status vk_dispatch_act(vk_ctx* ctx, vk_buffer* in, vk_buffer* out, uint64_t count, uint32_t mode);
 lecnn_status vk_dispatch_pool(vk_ctx* ctx, vk_buffer* in, vk_buffer* out,
                              uint32_t cin, uint32_t hin, uint32_t win, uint32_t hout, uint32_t wout,

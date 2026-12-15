@@ -3,16 +3,17 @@
 
 static int is4(const lecnn_tensor* t) { return t && t->dims == 4; }
 
-lecnn_status lecnn_cpu_conv2d(const lecnn_tensor* in, const lecnn_tensor* w,
+lecnn_status lecnn_cpu_conv2d_dil(const lecnn_tensor* in, const lecnn_tensor* w,
                               const lecnn_tensor* b, lecnn_tensor* out,
                               uint32_t sh, uint32_t sw, int32_t ph, int32_t pw,
-                              uint32_t groups, uint32_t relu) {
-    if (!is4(in) || !is4(w) || !out || sh == 0 || sw == 0) return LECNN_ERR_INVALID_ARGUMENT;
+                              uint32_t groups, uint32_t relu, uint32_t dh, uint32_t dw) {
+    if (!is4(in) || !is4(w) || !out || sh == 0 || sw == 0 || dh == 0 || dw == 0) return LECNN_ERR_INVALID_ARGUMENT;
     int64_t N = in->shape[0], Cin = in->shape[1], H = in->shape[2], W = in->shape[3];
     int64_t Cout = w->shape[0], KH = w->shape[2], KW = w->shape[3];
     if (w->shape[1] * (int64_t)groups != Cin) return LECNN_ERR_INVALID_ARGUMENT;
-    int64_t Hout = (H + 2 * ph - KH) / (int64_t)sh + 1;
-    int64_t Wout = (W + 2 * pw - KW) / (int64_t)sw + 1;
+    int64_t KH_eff = (KH - 1) * (int64_t)dh + 1, KW_eff = (KW - 1) * (int64_t)dw + 1;
+    int64_t Hout = (H + 2 * ph - KH_eff) / (int64_t)sh + 1;
+    int64_t Wout = (W + 2 * pw - KW_eff) / (int64_t)sw + 1;
     if (Hout <= 0 || Wout <= 0) return LECNN_ERR_INVALID_ARGUMENT;
     int64_t oshape[4] = {N, Cout, Hout, Wout};
     lecnn_status st = lecnn_tensor_resize(out, 4, oshape);
@@ -28,8 +29,8 @@ lecnn_status lecnn_cpu_conv2d(const lecnn_tensor* in, const lecnn_tensor* w,
                 int64_t ich = g * cin_per_g + ic;
                 for (int64_t ky = 0; ky < KH; ky++)
                 for (int64_t kx = 0; kx < KW; kx++) {
-                    int64_t iy = (int64_t)oy * sh + ky - ph;
-                    int64_t ix = (int64_t)ox * sw + kx - pw;
+                    int64_t iy = (int64_t)oy * sh + ky * (int64_t)dh - ph;
+                    int64_t ix = (int64_t)ox * sw + kx * (int64_t)dw - pw;
                     if (iy < 0 || iy >= H || ix < 0 || ix >= W) continue;
                     float iv = in->data[((n * Cin + ich) * H + iy) * W + ix];
                     float wv = w->data[((oc * cin_per_g + ic) * KH + ky) * KW + kx];
@@ -41,6 +42,12 @@ lecnn_status lecnn_cpu_conv2d(const lecnn_tensor* in, const lecnn_tensor* w,
         }
     }
     return LECNN_OK;
+}
+lecnn_status lecnn_cpu_conv2d(const lecnn_tensor* in, const lecnn_tensor* w,
+                              const lecnn_tensor* b, lecnn_tensor* out,
+                              uint32_t sh, uint32_t sw, int32_t ph, int32_t pw,
+                              uint32_t groups, uint32_t relu) {
+    return lecnn_cpu_conv2d_dil(in, w, b, out, sh, sw, ph, pw, groups, relu, 1, 1);
 }
 lecnn_status lecnn_cpu_relu(lecnn_tensor* t, float alpha) {
     if (!t || !t->data) return LECNN_ERR_INVALID_ARGUMENT;
@@ -104,6 +111,39 @@ lecnn_status lecnn_cpu_div(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_t
     for (int64_t i = 0; i < n; i++) out->data[i] = a->data[i] / b->data[i];
     return LECNN_OK;
 }
+/* Broadcast binary op, mode 0 add 1 mul 2 sub 3 div. Right-aligned dims. */
+lecnn_status lecnn_cpu_binary_bcast(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out, int mode) {
+    if (!a || !b || !out || !a->data || !b->data) return LECNN_ERR_INVALID_ARGUMENT;
+    if (a->dims > 4 || b->dims > 4) return LECNN_ERR_INVALID_ARGUMENT;
+    int64_t as[4] = {1, 1, 1, 1}, bs[4] = {1, 1, 1, 1}, os[4];
+    for (int k = 0; k < a->dims; k++) as[4 - a->dims + k] = a->shape[k];
+    for (int k = 0; k < b->dims; k++) bs[4 - b->dims + k] = b->shape[k];
+    int odims = a->dims > b->dims ? a->dims : b->dims;
+    for (int d = 0; d < 4; d++) {
+        if (as[d] == bs[d]) os[d] = as[d];
+        else if (as[d] == 1) os[d] = bs[d];
+        else if (bs[d] == 1) os[d] = as[d];
+        else return LECNN_ERR_INVALID_ARGUMENT;
+    }
+    lecnn_status st = lecnn_tensor_resize(out, odims, os + (4 - odims));
+    if (st != LECNN_OK) return st;
+    int64_t total = 1; for (int d = 0; d < 4; d++) total *= os[d];
+    for (int64_t i = 0; i < total; i++) {
+        int64_t rem = i;
+        int64_t oc[4];
+        for (int d = 3; d >= 0; d--) { oc[d] = rem % os[d]; rem /= os[d]; }
+        int64_t ai = 0, bi = 0;
+        int64_t astr = 1, bstr = 1;
+        for (int d = 3; d >= 0; d--) {
+            ai += (as[d] == 1 ? 0 : oc[d]) * astr; astr *= as[d];
+            bi += (bs[d] == 1 ? 0 : oc[d]) * bstr; bstr *= bs[d];
+        }
+        float av = a->data[ai], bv = b->data[bi], r;
+        r = mode == 0 ? av + bv : mode == 1 ? av * bv : mode == 2 ? av - bv : av / bv;
+        out->data[i] = r;
+    }
+    return LECNN_OK;
+}
 lecnn_status lecnn_cpu_concat(const lecnn_tensor* a, const lecnn_tensor* b, lecnn_tensor* out) {
     if (!a || !b || !out || !a->data || !b->data || a->dims != 4 || b->dims != 4) return LECNN_ERR_INVALID_ARGUMENT;
     if (a->shape[0] != b->shape[0] || a->shape[2] != b->shape[2] || a->shape[3] != b->shape[3]) return LECNN_ERR_INVALID_ARGUMENT;
@@ -137,6 +177,7 @@ static float act_eval(int mode, float x) {
         case 5: { float h = x < -3.0f ? 0.0f : (x > 3.0f ? 1.0f : x / 6.0f + 0.5f);            /* hardswish */
                   return x * h; }
         case 6: return erff(x); /* exact on CPU; GPU uses A&S 7.1.26 approximation */
+        case 7: return x > 20.0f ? x : log1pf(expf(x)); /* softplus */
     }
     return x;
 }
@@ -151,7 +192,7 @@ lecnn_status lecnn_cpu_act(const lecnn_tensor* in, lecnn_tensor* out, int mode) 
     return LECNN_OK;
 }
 lecnn_status lecnn_cpu_pool2d(const lecnn_tensor* in, lecnn_tensor* out, uint32_t kh, uint32_t kw,
-                              uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, int is_max, int ceil_mode) {
+                              uint32_t sh, uint32_t sw, int32_t ph, int32_t pw, int is_max, int ceil_mode, int count_include_pad) {
     if (!is4(in) || !out || !in->data || !kh || !kw || !sh || !sw) return LECNN_ERR_INVALID_ARGUMENT;
     int64_t N = in->shape[0], C = in->shape[1], H = in->shape[2], W = in->shape[3];
     int64_t Ho, Wo;
@@ -178,7 +219,7 @@ lecnn_status lecnn_cpu_pool2d(const lecnn_tensor* in, lecnn_tensor* out, uint32_
             float v = in->data[((n * C + c) * H + iy) * W + ix];
             if (is_max) { if (v > acc) acc = v; } else { acc += v; cnt += 1.0f; }
         }
-        if (!is_max) acc = cnt > 0 ? acc / cnt : 0.0f; /* avgpool count_include_pad=0 semantics */
+        if (!is_max) acc = count_include_pad ? acc / (float)(kh * kw) : (cnt > 0 ? acc / cnt : 0.0f);
         out->data[((n * C + c) * Ho + oy) * Wo + ox] = acc;
     }
     return LECNN_OK;
@@ -301,6 +342,55 @@ lecnn_status lecnn_cpu_transpose(const lecnn_tensor* in, lecnn_tensor* out, cons
         for (int d = 0; d < 4; d++) { idx[d] = (int)(rem / ostr[d]); rem %= ostr[d]; }
         for (int d = 0; d < 4; d++) src += idx[d] * istr[perm[d]];
         out->data[i] = in->data[src];
+    }
+    return LECNN_OK;
+}
+lecnn_status lecnn_cpu_slice_ch(const lecnn_tensor* in, lecnn_tensor* out, int64_t c0, int64_t c1) {
+    if (!is4(in) || !out || !in->data || c0 < 0 || c1 <= c0 || c1 > in->shape[1]) return LECNN_ERR_INVALID_ARGUMENT;
+    int64_t N = in->shape[0], H = in->shape[2], W = in->shape[3];
+    int64_t s[4] = {N, c1 - c0, H, W};
+    lecnn_status st = lecnn_tensor_resize(out, 4, s);
+    if (st != LECNN_OK) return st;
+    int64_t HW = H * W;
+    for (int64_t n = 0; n < N; n++)
+        memcpy(out->data + n * (c1 - c0) * HW, in->data + (n * in->shape[1] + c0) * HW,
+               (size_t)(c1 - c0) * HW * sizeof(float));
+    return LECNN_OK;
+}
+lecnn_status lecnn_cpu_channel_shuffle(const lecnn_tensor* in, lecnn_tensor* out, uint32_t g) {
+    if (!is4(in) || !out || !in->data || g == 0 || (in->shape[1] % g) != 0) return LECNN_ERR_INVALID_ARGUMENT;
+    if (in != out) {
+        lecnn_status st = lecnn_tensor_resize(out, 4, in->shape);
+        if (st != LECNN_OK) return st;
+    }
+    int64_t N = in->shape[0], C = in->shape[1], HW = in->shape[2] * in->shape[3];
+    int64_t cg = C / g;
+    for (int64_t n = 0; n < N; n++)
+        for (int64_t oc = 0; oc < C; oc++) {
+            int64_t a = oc / g, b = oc % g;      /* out channel oc <- in channel b*cg + a */
+            int64_t ic_ = b * cg + a;
+            memcpy(out->data + (n * C + oc) * HW, in->data + (n * C + ic_) * HW, (size_t)HW * sizeof(float));
+        }
+    return LECNN_OK;
+}
+lecnn_status lecnn_cpu_layernorm_ch(const lecnn_tensor* in, const float* gamma, const float* beta, float eps, lecnn_tensor* out) {
+    if (!is4(in) || !out || !in->data || !gamma || !beta) return LECNN_ERR_INVALID_ARGUMENT;
+    if (in != out) {
+        lecnn_status st = lecnn_tensor_resize(out, 4, in->shape);
+        if (st != LECNN_OK) return st;
+    }
+    int64_t N = in->shape[0], C = in->shape[1], HW = in->shape[2] * in->shape[3];
+    for (int64_t n = 0; n < N; n++) for (int64_t i = 0; i < HW; i++) {
+        float sum = 0.0f, sums = 0.0f;
+        for (int64_t c = 0; c < C; c++) { float v = in->data[(n * C + c) * HW + i]; sum += v; sums += v * v; }
+        float mean = sum / (float)C;
+        float var = sums / (float)C - mean * mean;
+        if (var < 0.0f) var = 0.0f;
+        float inv = 1.0f / sqrtf(var + eps);
+        for (int64_t c = 0; c < C; c++) {
+            float v = in->data[(n * C + c) * HW + i];
+            out->data[(n * C + c) * HW + i] = (v - mean) * inv * gamma[c] + beta[c];
+        }
     }
     return LECNN_OK;
 }

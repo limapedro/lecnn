@@ -16,6 +16,7 @@ header, slots (dtype/dims/flags/shape/payload/scales), nodes (raw
 lecnn_node struct: 13 int32 + 2 float32 + 4 int32 = 76 bytes, no padding
 since every field is 4-byte aligned).
 """
+import os
 import struct
 import sys
 
@@ -52,6 +53,10 @@ OP_HARDSWISH = 22
 OP_SUB = 23
 OP_DIV = 24
 OP_ERF = 25
+OP_SLICE_CH = 26
+OP_CHANNEL_SHUFFLE = 27
+OP_SOFTPLUS = 28
+OP_LAYERNORM_CH = 29
 
 NONE = 0xFFFFFFFF
 
@@ -93,9 +98,52 @@ def convert(onnx_path, out_path):
     for init in graph.initializer:
         shapes[init.name] = list(init.dims)
 
+    # Constant folding for size/bound tensors (Slice starts/ends, etc.):
+    # evaluate initializer/Constant/arithmetic chains in graph order.
+    const_vals = {}
+    for init in graph.initializer:
+        const_vals[init.name] = numpy_helper.to_array(init)
+    for node in graph.node:
+        if node.op_type == "Constant":
+            for a in node.attribute:
+                if a.name == "value":
+                    const_vals[node.output[0]] = numpy_helper.to_array(a.t)
+        elif node.op_type in ("Add", "Sub", "Mul", "Div") and len(node.input) == 2 \
+                and node.input[0] in const_vals and node.input[1] in const_vals:
+            x, y = const_vals[node.input[0]], const_vals[node.input[1]]
+            const_vals[node.output[0]] = {"Add": x + y, "Sub": x - y, "Mul": x * y, "Div": x / y}[node.op_type]
+        elif node.op_type == "Cast" and node.input and node.input[0] in const_vals:
+            for a in node.attribute:
+                if a.name == "to":
+                    const_vals[node.output[0]] = const_vals[node.input[0]].astype(
+                        {1: np.float32, 6: np.int32, 7: np.int64, 3: np.uint8}.get(a.i, np.float32))
+        elif node.op_type == "Shape" and node.input and node.input[0] in shapes:
+            const_vals[node.output[0]] = np.asarray(shapes[node.input[0]], dtype=np.int64)
+        elif node.op_type == "Gather" and len(node.input) == 2 and node.input[0] in const_vals and node.input[1] in const_vals:
+            gattrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+            const_vals[node.output[0]] = np.take(const_vals[node.input[0]],
+                                                 np.asarray(const_vals[node.input[1]]).reshape(-1).astype(np.int64),
+                                                 axis=int(gattrs.get("axis", 0)))
+        elif node.op_type == "Slice" and len(node.input) >= 3 and all(nm in const_vals for nm in node.input[:5] if nm):
+            data = np.asarray(const_vals[node.input[0]])
+            starts = [int(v) for v in np.asarray(const_vals[node.input[1]]).reshape(-1).tolist()]
+            ends = [int(v) for v in np.asarray(const_vals[node.input[2]]).reshape(-1).tolist()]
+            axes = [int(v) for v in np.asarray(const_vals[node.input[3]]).reshape(-1).tolist()] if len(node.input) > 3 and node.input[3] in const_vals else list(range(data.ndim))
+            steps = [int(v) for v in np.asarray(const_vals[node.input[4]]).reshape(-1).tolist()] if len(node.input) > 4 and node.input[4] in const_vals else [1] * len(axes)
+            sl = [slice(None)] * data.ndim
+            for ax, st_, en_, sp_ in zip(axes, starts, ends, steps):
+                ax = ax if ax >= 0 else data.ndim + ax
+                sl[ax] = slice(st_, en_, sp_)
+            const_vals[node.output[0]] = data[tuple(sl)]
+        elif node.op_type == "Concat" and node.input and all(nm in const_vals for nm in node.input if nm):
+            cattrs = {a.name: onnx.helper.get_attribute_value(a) for a in node.attribute}
+            const_vals[node.output[0]] = np.concatenate(
+                [np.asarray(const_vals[nm]) for nm in node.input if nm], axis=int(cattrs.get("axis", 0)))
+
     slots = []   # dicts: dtype, dims, flags, shape, array(np|None)
     name_to_slot = {}
     slot_arrays = {}  # slot idx -> np array (for weight folding)
+    ignored = set()   # names of dummy (shape-plumbing) slots
 
     def add_slot(name, dtype, dims, flags, shape, array=None):
         idx = len(slots)
@@ -151,6 +199,9 @@ def convert(onnx_path, out_path):
 
     nodes = []          # node dicts (packed at write time so folding can patch)
     conv_map = {}       # output slot -> dict(w=slot, b=slot|None, node=dict, cout)
+    nhwc_mode = False   # inside a Transpose(0,2,3,1)..Transpose(0,3,1,2) LN/MLP region:
+                        # tensors are NHWC in ONNX but stay NCHW in LeCNN (LN_CH + 1x1 convs
+                        # are layout-equivariant), so the closing transpose is an alias.
 
     def emit(op, inputs, output_slot, **kw):
         nd = dict(op=op, inputs=list(inputs), weight=kw.pop("weight", NONE),
@@ -177,9 +228,85 @@ def convert(onnx_path, out_path):
             attrs[a.name] = v.decode() if isinstance(v, bytes) else v
         op = node.op_type
         out_name = node.output[0]
+        if os.environ.get("LECNN_CONVERT_DEBUG"):
+            print(f"[{i - 1}] {op} {list(node.input)} -> {list(node.output)}")
 
         if op == "Identity":
             name_to_slot[out_name] = slot_of(node.input[0])
+            continue
+
+        if op in ("Shape", "Gather", "ConstantOfShape", "Expand"):
+            # Size-computation plumbing (dynamic resize/reshape sizes). LeCNN
+            # uses statically inferred shapes instead (Resize/Reshape nodes read
+            # shapes from ONNX shape inference), so register dummy slots only.
+            # If such a value ever feeds real compute, checksums will catch it.
+            for nm in node.output:
+                if nm:
+                    add_slot(nm, LECNN_F32, 4, 0, [1, 1, 1, 1])
+                    ignored.add(nm)
+            continue
+
+        if op == "Split":
+            if node.input[0] in ignored:
+                for nm in node.output:
+                    if nm:
+                        add_slot(nm, LECNN_F32, 4, 0, [1, 1, 1, 1])
+                        ignored.add(nm)
+                continue
+            if int(attrs.get("axis", 0)) == 0:
+                # exporter artifact: splitting the batch dim into one chunk = identity
+                sizes0 = attrs.get("split")
+                if sizes0 is None and len(node.input) > 1 and node.input[1] in const_vals:
+                    sizes0 = [int(v) for v in np.asarray(const_vals[node.input[1]]).reshape(-1).tolist()]
+                if sizes0 and len(sizes0) == 1 and len(node.output) == 1:
+                    name_to_slot[node.output[0]] = slot_of(node.input[0])
+                    continue
+                raise ValueError("Split: only single-chunk axis-0 supported")
+            if int(attrs.get("axis", 0)) != 1:
+                raise ValueError("Split: only channel axis supported")
+            in_shape = shapes.get(node.input[0])
+            sizes = attrs.get("split")
+            if sizes is None:
+                sizes = []
+                for nm in node.output:
+                    s = shapes.get(nm)
+                    sizes.append(int(s[1]) if s and len(s) > 1 else None)
+            if any(s is None for s in sizes):
+                raise ValueError("Split: output channel sizes unknown")
+            start = 0
+            for nm, sz in zip(node.output, sizes):
+                os_ = new_out(nm)
+                emit(OP_SLICE_CH, [slot_of(node.input[0])], os_,
+                     kernel_h=int(start), kernel_w=int(start + int(sz)))
+                start += int(sz)
+            continue
+
+        if op == "Slice":
+            if node.input[0] in ignored:
+                for nm in node.output:
+                    if nm:
+                        add_slot(nm, LECNN_F32, 4, 0, [1, 1, 1, 1])
+                        ignored.add(nm)
+                continue
+            # channel-only slice: axes==[1], steps all 1
+            def const_ints(nm):
+                if nm in const_vals:
+                    return [int(round(float(v))) for v in np.asarray(const_vals[nm]).reshape(-1).tolist()]
+                return [int(round(float(v))) for v in const_array(nm).reshape(-1).tolist()]
+            starts = const_ints(node.input[1])
+            ends = const_ints(node.input[2])
+            axes = const_ints(node.input[3]) if len(node.input) > 3 and node.input[3] else [0, 1]
+            steps = const_ints(node.input[4]) if len(node.input) > 4 and node.input[4] else [1] * len(axes)
+            axes = [a if a >= 0 else 4 + a for a in axes]
+            if axes != [1] or steps != [1] or len(starts) != 1:
+                raise ValueError(f"Slice axes={axes} steps={steps} not supported (channel-only)")
+            in_shape = shapes.get(node.input[0], [1, 0, 1, 1])
+            c0 = starts[0]
+            c1 = min(ends[0], int(in_shape[1])) if in_shape[1] else ends[0]
+            if c0 < 0:
+                c0 = int(in_shape[1]) + c0
+            out_slot = new_out(out_name)
+            emit(OP_SLICE_CH, [slot_of(node.input[0])], out_slot, kernel_h=int(c0), kernel_w=int(c1))
             continue
 
         if op == "Constant":
@@ -203,10 +330,50 @@ def convert(onnx_path, out_path):
             add_slot(out_name, LECNN_F32, len(shape), WEIGHT, shape, array=arr)
             continue
 
-        if op == "Conv":
+        # Any other op whose PRIMARY data input is shape-plumbing (ignored) is
+        # plumbing too. (Auxiliary inputs like Resize sizes are ignored by
+        # design and must not trigger this.)
+        if node.input and node.input[0] in ignored:
+            for nm in node.output:
+                if nm:
+                    add_slot(nm, LECNN_F32, 4, 0, [1, 1, 1, 1])
+                    ignored.add(nm)
+            continue
+
+        if op == "ConvTranspose":
+            # k == stride case (decoder upsampling): ConvTranspose == 1x1 conv
+            # channel expansion + PixelShuffle, with per-channel bias affine after.
+            strides = attrs.get("strides", [1, 1])
+            pads = attrs.get("pads", [0, 0, 0, 0])
+            kshape = attrs.get("kernel_shape")
+            warr = const_array(node.input[1])  # [Cin, Cout/groups, kh, kw]
+            if list(pads) != [0, 0, 0, 0] or not kshape or kshape[0] != kshape[1] \
+                    or int(strides[0]) != int(kshape[0]) or int(strides[1]) != int(kshape[1]) \
+                    or int(attrs.get("group", 1)) != 1:
+                raise ValueError(f"ConvTranspose pads={pads} kernel={kshape} strides={strides} not supported (only k=stride, pad=0)")
+            s = int(kshape[0])
+            cin, cout = int(warr.shape[0]), int(warr.shape[1])
+            # weight'[c_out*s*s + ky*s + kx, c_in] = W[c_in, c_out, ky, kx]
+            wflat = warr.transpose(1, 2, 3, 0).reshape(cout * s * s, cin, 1, 1).astype(np.float32)
+            wslot = add_slot(None, LECNN_F32, 4, WEIGHT, list(wflat.shape), array=wflat)
+            x = slot_of(node.input[0])
+            zb = zero_bias(cout * s * s)
+            mid = new_out(out_name + "#ct_expand")
+            emit(OP_CONV2D, [x], mid, weight=wslot, bias=zb, stride=(1, 1), pad=(0, 0))
+            if len(node.input) > 2 and node.input[2]:
+                barr = const_array(node.input[2])
+                ones = np.ones((cout,), dtype=np.float32)
+                ws = add_slot(None, LECNN_F32, 4, WEIGHT, [cout, 1, 1, 1], array=ones)
+                wb = add_slot(None, LECNN_F32, 4, WEIGHT, [cout, 1, 1, 1], array=barr.astype(np.float32))
+                ps_out = new_out(out_name + "#ct_ps")
+                emit(OP_PIXELSHUFFLE, [mid], ps_out, upscale=s)
+                out_slot = new_out(out_name)
+                emit(OP_CHANNEL_AFFINE, [ps_out], out_slot, weight=ws, bias=wb)
+            else:
+                out_slot = new_out(out_name)
+                emit(OP_PIXELSHUFFLE, [mid], out_slot, upscale=s)
+        elif op == "Conv":
             dil = attrs.get("dilations", [1, 1])
-            if list(dil) != [1, 1]:
-                raise ValueError("dilated conv not supported")
             strides = attrs.get("strides", [1, 1])
             pads = attrs.get("pads", [0, 0, 0, 0])
             if pads[0] != pads[2] or pads[1] != pads[3]:
@@ -222,6 +389,7 @@ def convert(onnx_path, out_path):
             nd = emit(OP_CONV2D, [x], out_slot, weight=w, bias=b,
                       stride=(int(strides[0]), int(strides[1])),
                       pad=(int(pads[0]), int(pads[1])),
+                      kernel_h=int(dil[0]), kernel_w=int(dil[1]),  # CONV2D: kernel_* = dilation
                       groups=int(attrs.get("group", 1)))
             conv_map[out_slot] = dict(w=w, b=b, node=nd, cout=cout)
         elif op == "BatchNormalization":
@@ -254,10 +422,11 @@ def convert(onnx_path, out_path):
                 wb = add_slot(None, LECNN_F32, 4, WEIGHT, [len(s), 1, 1, 1], array=sh)
                 out_slot = new_out(out_name)
                 emit(OP_CHANNEL_AFFINE, [x], out_slot, weight=ws, bias=wb)
-        elif op in ("Relu", "LeakyRelu", "Sigmoid", "Tanh", "HardSwish", "Erf",
+        elif op in ("Relu", "LeakyRelu", "Sigmoid", "Tanh", "HardSwish", "Erf", "Softplus",
                     "GlobalAveragePool"):
             lut = {"Relu": OP_RELU, "LeakyRelu": OP_LEAKY_RELU, "Sigmoid": OP_SIGMOID,
                    "Tanh": OP_TANH, "HardSwish": OP_HARDSWISH, "Erf": OP_ERF,
+                   "Softplus": OP_SOFTPLUS,
                    "GlobalAveragePool": OP_GLOBAL_AVGPOOL}
             out_slot = new_out(out_name)
             kw = {}
@@ -267,20 +436,58 @@ def convert(onnx_path, out_path):
         elif op in ("MaxPool", "AveragePool"):
             if list(attrs.get("dilations", [1, 1])) != [1, 1]:
                 raise ValueError("dilated pooling not supported")
-            if op == "AveragePool" and int(attrs.get("count_include_pad", 0)) != 0:
-                raise ValueError("AveragePool count_include_pad=1 not supported")
             kh, kw_ = [int(v) for v in attrs["kernel_shape"]]
             strides = attrs.get("strides", [1, 1])
             pads = attrs.get("pads", [0, 0, 0, 0])
             if pads[0] != pads[2] or pads[1] != pads[3]:
                 raise ValueError("asymmetric padding not supported")
             out_slot = new_out(out_name)
+            # groups field for pools: bit0=ceil_mode, bit1=count_include_pad
+            gflags = int(attrs.get("ceil_mode", 0)) | (int(attrs.get("count_include_pad", 0)) << 1)
             emit(OP_MAXPOOL2D if op == "MaxPool" else OP_AVGPOOL2D,
                  [slot_of(node.input[0])], out_slot,
                  stride=(int(strides[0]), int(strides[1])),
                  pad=(int(pads[0]), int(pads[1])),
                  kernel_h=kh, kernel_w=kw_,
-                 groups=int(attrs.get("ceil_mode", 0)))  # groups field = ceil flag for pools
+                 groups=gflags)
+        elif op == "HardSigmoid":
+            # y = clamp(alpha*x + beta, 0, 1); decomposed into Mul/Add/Clamp
+            # over broadcast scalar constants (executor broadcast binary ops).
+            alpha = float(attrs.get("alpha", 0.2))
+            beta = float(attrs.get("beta", 0.5))
+            x = slot_of(node.input[0])
+            def scalar_slot(v):
+                return add_slot(None, LECNN_F32, 4, WEIGHT, [1, 1, 1, 1],
+                                array=np.array([v], dtype=np.float32))
+            t1 = new_out(out_name + "#hs_mul")
+            emit(OP_MUL, [x, scalar_slot(alpha)], t1)
+            t2 = new_out(out_name + "#hs_add")
+            emit(OP_ADD, [t1, scalar_slot(beta)], t2)
+            out_slot = new_out(out_name)
+            emit(OP_CLAMP, [t2], out_slot, alpha=0.0, beta=1.0)
+        elif op == "ReduceMean":
+            axes = [int(a) for a in attrs.get("axes", [])]
+            if not axes and len(node.input) > 1 and node.input[1]:
+                try:
+                    axes = [int(v) for v in const_array(node.input[1]).reshape(-1).tolist()]
+                except Exception:
+                    axes = []
+            in_shape = shapes.get(node.input[0], [1, 1, 1, 1])
+            axes = sorted(a if a >= 0 else len(in_shape) + a for a in axes)
+            if axes == [2, 3]:
+                if int(attrs.get("keepdims", 1)) == 1:
+                    out_slot = new_out(out_name)
+                    emit(OP_GLOBAL_AVGPOOL, [slot_of(node.input[0])], out_slot)
+                else:
+                    gap_slot = new_out(out_name + "#gap")
+                    emit(OP_GLOBAL_AVGPOOL, [slot_of(node.input[0])], gap_slot)
+                    oshape = shapes.get(out_name)
+                    if not oshape:
+                        raise ValueError("ReduceMean keepdims=0: output shape unknown")
+                    out_slot = new_out(out_name, dims=len(oshape), shape=list(oshape))
+                    emit(OP_RESHAPE, [gap_slot], out_slot)
+            else:
+                raise ValueError(f"ReduceMean axes={axes} not supported (only [2,3])")
         elif op == "Softmax":
             axis = int(attrs.get("axis", -1))
             if axis != 1:
@@ -300,14 +507,29 @@ def convert(onnx_path, out_path):
             emit(OP_PIXELSHUFFLE, [slot_of(node.input[0])], out_slot,
                  upscale=int(attrs["blocksize"]))
         elif op in ("Add", "Sub", "Mul", "Div"):
+            if any(nm in ignored for nm in node.input if nm):
+                add_slot(out_name, LECNN_F32, 4, 0, [1, 1, 1, 1])
+                ignored.add(out_name)
+                continue
+            if all(nm in const_vals for nm in node.input if nm):
+                x, y = const_vals[node.input[0]], const_vals[node.input[1]]
+                const_vals[out_name] = {"Add": x + y, "Sub": x - y, "Mul": x * y, "Div": x / y}[op]
+                add_slot(out_name, LECNN_F32, 4, 0, [1, 1, 1, 1])
+                ignored.add(out_name)
+                continue
             lut = {"Add": OP_ADD, "Sub": OP_SUB, "Mul": OP_MUL, "Div": OP_DIV}
             a, b = slot_of(node.input[0]), slot_of(node.input[1])
             # scalar broadcast constants: materialize as full-shape const slot via reshape target shape
             oshape = shapes.get(out_name)
+            if nhwc_mode and oshape and len(oshape) == 4:
+                oshape = [oshape[0], oshape[3], oshape[1], oshape[2]]  # ONNX NHWC -> LeCNN NCHW
             for which, nm in ((0, node.input[0]), (1, node.input[1])):
                 sidx = a if which == 0 else b
                 arr = slot_arrays.get(sidx)
                 bshape = shapes.get(nm) or (list(arr.shape) if arr is not None else None)
+                if nhwc_mode and arr is not None and arr.ndim == 1:
+                    arr = arr.reshape(1, -1, 1, 1)  # per-channel scale in NHWC -> [1,C,1,1]
+                    bshape = [1, int(arr.shape[1]), 1, 1]
                 if arr is not None and oshape and bshape is not None and list(bshape) != list(oshape):
                     try:
                         full = np.broadcast_to(arr, oshape).astype(np.float32).copy()
@@ -321,8 +543,27 @@ def convert(onnx_path, out_path):
             out_slot = new_out(out_name)
             emit(lut[op], [a, b], out_slot)
         elif op == "Concat":
-            if int(attrs.get("axis", 1)) != 1:
-                raise ValueError("only channel-axis (axis=1) Concat supported")
+            if any(nm in ignored for nm in node.input):
+                for nm in node.output:
+                    add_slot(nm, LECNN_F32, 4, 0, [1, 1, 1, 1])
+                    ignored.add(nm)
+                continue
+            if all(nm in const_vals for nm in node.input):
+                cax = int(attrs.get("axis", 0))
+                const_vals[out_name] = np.concatenate(
+                    [np.asarray(const_vals[nm]) for nm in node.input], axis=cax)
+                add_slot(out_name, LECNN_F32, 4, 0, [1, 1, 1, 1])
+                ignored.add(out_name)
+                continue
+            caxis = int(attrs.get("axis", 1))
+            in0_shape = shapes.get(node.input[0], [1, 1, 1, 1])
+            if caxis < 0:
+                caxis += len(in0_shape)
+            if caxis != 1:
+                raise ValueError(f"only channel-axis (axis=1) Concat supported, got {attrs.get('axis')}")
+            if len(node.input) == 1:
+                name_to_slot[out_name] = slot_of(node.input[0])
+                continue
             acc = slot_of(node.input[0])
             for j, nm in enumerate(node.input[1:]):
                 last = j == len(node.input) - 2
@@ -343,6 +584,25 @@ def convert(onnx_path, out_path):
             out_slot = new_out(out_name)
             emit(OP_CLAMP, [slot_of(node.input[0])], out_slot, alpha=lo, beta=hi)
         elif op in ("Flatten", "Reshape", "Squeeze", "Unsqueeze"):
+            # Channel-shuffle pattern: Reshape -> Transpose(0,2,1,3,4) -> Reshape
+            # (5D intermediate cannot be represented in LeCNN's 4D slots).
+            if op == "Reshape" and i < len(onnx_nodes):
+                tnode = onnx_nodes[i]
+                j = i + 1
+                while j < len(onnx_nodes) and onnx_nodes[j].op_type == "Constant":
+                    j += 1  # shape constants between Transpose and Reshape
+                rnode = onnx_nodes[j] if j < len(onnx_nodes) else None
+                tattrs = {a.name: onnx.helper.get_attribute_value(a) for a in tnode.attribute}
+                tperm = [int(v) for v in tattrs.get("perm", [])]
+                if tnode.op_type == "Transpose" and tperm == [0, 2, 1, 3, 4] and rnode is not None and rnode.op_type == "Reshape":
+                    mid_shape = shapes.get(tnode.input[0], [])
+                    if len(mid_shape) == 5:
+                        groups = int(mid_shape[1])
+                        final_name = rnode.output[0]
+                        out_slot = new_out(final_name)
+                        emit(OP_CHANNEL_SHUFFLE, [slot_of(node.input[0])], out_slot, upscale=groups)
+                        i = j + 1
+                        continue
             oshape = shapes.get(out_name)
             if not oshape:
                 raise ValueError(f"{op}: output shape unknown (shape inference failed)")
@@ -354,6 +614,13 @@ def convert(onnx_path, out_path):
                 raise ValueError(f"Resize mode {mode!r} not supported")
             axes = attrs.get("axes")
             oshape = shapes.get(out_name)
+            if (not oshape or len(oshape) != 4) and len(node.input) > 3 and node.input[3] in const_vals:
+                sizes = [int(v) for v in np.asarray(const_vals[node.input[3]]).reshape(-1).tolist()]
+                in_shape = shapes.get(node.input[0], [1, 1, 1, 1])
+                if len(sizes) == 4:
+                    oshape = sizes
+                elif len(sizes) == 2 and len(in_shape) == 4:
+                    oshape = [in_shape[0], in_shape[1], sizes[0], sizes[1]]
             if not oshape or len(oshape) != 4:
                 raise ValueError("Resize: output shape unknown (shape inference failed)")
             if axes is not None and list(axes) not in ([2, 3], [1, 2, 3], [-2, -1]):
@@ -362,10 +629,37 @@ def convert(onnx_path, out_path):
             emit(OP_RESIZE, [slot_of(node.input[0])], out_slot,
                  kernel_h=int(oshape[2]), kernel_w=int(oshape[3]),
                  upscale=1 if mode == "linear" else 0)
+        elif op == "LayerNormalization":
+            # Direct NCHW channel LN (axis=1) only; the NHWC pattern is handled in Transpose below.
+            if int(attrs.get("axis", -1)) != 1:
+                raise ValueError(f"LayerNormalization axis={attrs.get('axis')} not supported directly (NHWC pattern handled via Transpose)")
+            gamma = slot_of(node.input[1])
+            beta = slot_of(node.input[2]) if len(node.input) > 2 and node.input[2] else NONE
+            out_slot = new_out(out_name)
+            emit(OP_LAYERNORM_CH, [slot_of(node.input[0])], out_slot, weight=gamma, bias=beta,
+                 alpha=float(attrs.get("epsilon", 1e-5)))
         elif op == "Transpose":
             perm = attrs.get("perm")
             if not perm or len(perm) != 4:
                 raise ValueError("Transpose: only 4D perm supported")
+            # Close of an NHWC region: identity in LeCNN's virtual-NCHW handling.
+            if list(perm) == [0, 3, 1, 2] and nhwc_mode:
+                name_to_slot[out_name] = slot_of(node.input[0])
+                nhwc_mode = False
+                continue
+            # ConvNeXt pattern start: Transpose(0,2,3,1) -> LayerNormalization(axis=-1) -> [MLP] -> Transpose(0,3,1,2)
+            if list(perm) == [0, 2, 3, 1] and i < len(onnx_nodes) and onnx_nodes[i].op_type == "LayerNormalization":
+                ln = onnx_nodes[i]
+                lnattrs = {a.name: onnx.helper.get_attribute_value(a) for a in ln.attribute}
+                if int(lnattrs.get("axis", -1)) in (-1, 3):
+                    gamma = slot_of(ln.input[1])
+                    beta = slot_of(ln.input[2]) if len(ln.input) > 2 and ln.input[2] else NONE
+                    i += 1
+                    out_slot = new_out(ln.output[0])
+                    emit(OP_LAYERNORM_CH, [slot_of(node.input[0])], out_slot, weight=gamma, bias=beta,
+                         alpha=float(lnattrs.get("epsilon", 1e-5)))
+                    nhwc_mode = True
+                    continue
             packed = 0
             for k, pv in enumerate(perm):
                 packed |= (int(pv) & 3) << (2 * k)

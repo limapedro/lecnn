@@ -1,0 +1,34 @@
+#version 450
+/* Binary op with NCHW broadcast. mode: 0 add, 1 mul, 2 sub, 3 div.
+   Operand dims of size 1 (or padded leading) broadcast; index math from shapes. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer A { float a_data[]; };
+layout(set = 0, binding = 1) readonly buffer B { float b_data[]; };
+layout(set = 0, binding = 3) buffer Output { float out_data[]; };
+layout(push_constant) uniform Push {
+    uint count; uint mode;
+    uint on, oc, oh, ow;
+    uint an, ac, ah, aw;
+    uint bn, bc, bh, bw;
+} p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.count) return;
+    uint ow = p.ow, oh = p.oh, oc = p.oc;
+    uint w = idx % ow;
+    uint t = idx / ow;
+    uint h = t % oh; t /= oh;
+    uint c = t % oc;
+    uint n = t / oc;
+    uint ai = ((n % p.an) * (p.ac * p.ah * p.aw))
+            + ((p.ac == 1u ? 0u : c) * (p.ah * p.aw))
+            + ((p.ah == 1u ? 0u : h) * p.aw)
+            + (p.aw == 1u ? 0u : w);
+    uint bi = ((n % p.bn) * (p.bc * p.bh * p.bw))
+            + ((p.bc == 1u ? 0u : c) * (p.bh * p.bw))
+            + ((p.bh == 1u ? 0u : h) * p.bw)
+            + (p.bw == 1u ? 0u : w);
+    float av = a_data[ai], bv = b_data[bi];
+    float r = p.mode == 0u ? av + bv : p.mode == 1u ? av * bv : p.mode == 2u ? av - bv : av / bv;
+    out_data[idx] = r;
+}

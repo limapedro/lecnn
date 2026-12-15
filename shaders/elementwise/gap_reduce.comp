@@ -1,0 +1,22 @@
+#version 450
+/* Parallel global-average-pool: one workgroup (256 threads) per (n,c),
+   strided partial sums + shared tree reduction. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { float in_data[]; };
+layout(set = 0, binding = 3) buffer Out { float out_data[]; };
+layout(push_constant) uniform Push { uint cin; uint hw; } p;
+shared float red[256];
+void main() {
+    uint nc = gl_WorkGroupID.z;
+    uint tid = gl_LocalInvocationID.x;
+    const uint base = nc * p.hw;
+    float acc = 0.0;
+    for (uint i = tid; i < p.hw; i += 256u) acc += in_data[base + i];
+    red[tid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    if (tid == 0u) out_data[nc] = red[0] / float(p.hw);
+}

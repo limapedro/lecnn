@@ -39,6 +39,7 @@ if(LECNN_WITH_VULKAN)
     set(SHADER_DEFS
       "convolution/conv.comp:conv_comp_spv"
       "convolution/conv_tiled.comp:conv_tiled_comp_spv"
+      "convolution/conv_dil.comp:conv_dil_comp_spv"
       "convolution/conv_tiled_f16.comp:conv_tiled_f16_comp_spv"
       "convolution/conv_f16_direct.comp:conv_f16_direct_comp_spv"
       "convolution/conv_int4.comp:conv_int4_comp_spv"
@@ -80,7 +81,13 @@ if(LECNN_WITH_VULKAN)
       "elementwise/transpose.comp:transpose_comp_spv"
       "elementwise/linear.comp:linear_comp_spv"
       "elementwise/sub.comp:sub_comp_spv"
-      "elementwise/div.comp:div_comp_spv")
+      "elementwise/div.comp:div_comp_spv"
+      "elementwise/binary_bcast.comp:binary_bcast_comp_spv"
+      "elementwise/slice_ch.comp:slice_ch_comp_spv"
+      "elementwise/channel_shuffle.comp:channel_shuffle_comp_spv"
+      "elementwise/elementwise4.comp:elementwise4_comp_spv"
+      "elementwise/gap_reduce.comp:gap_reduce_comp_spv"
+      "elementwise/layernorm_ch.comp:layernorm_ch_comp_spv")
     set(GEN_HEADERS "")
     foreach(sd IN LISTS SHADER_DEFS)
       string(REPLACE ":" ";" parts "${sd}")

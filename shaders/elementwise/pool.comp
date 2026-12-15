@@ -32,5 +32,6 @@ void main() {
     }
     if (p.mode == 1u) acc = cnt > 0.0 ? acc / cnt : 0.0;
     if (p.mode == 2u) acc = acc / float(p.hin * p.win);
+    if (p.mode == 3u) acc = acc / float(p.kh * p.kw); /* avg with count_include_pad=1 */
     out_data[(n * p.cin + c) * p.hout * p.wout + oy * p.wout + ox] = acc;
 }

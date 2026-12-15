@@ -1,0 +1,19 @@
+#version 450
+/* Channel slice copy: out[n, c, y, x] = in[n, c + c0, y, x]. */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { float in_data[]; };
+layout(set = 0, binding = 3) buffer Out { float out_data[]; };
+layout(push_constant) uniform Push {
+    uint cin, h, w, cout, c0;
+} p;
+void main() {
+    uint ox = gl_GlobalInvocationID.x;
+    uint oy = gl_GlobalInvocationID.y;
+    uint z = gl_GlobalInvocationID.z;
+    if (ox >= p.w || oy >= p.h) return;
+    uint oc = z % p.cout;
+    uint n = z / p.cout;
+    uint ic = oc + p.c0;
+    out_data[(n * p.cout + oc) * p.h * p.w + oy * p.w + ox] =
+        in_data[(n * p.cin + ic) * p.h * p.w + oy * p.w + ox];
+}

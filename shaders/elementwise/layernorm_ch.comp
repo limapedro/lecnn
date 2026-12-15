@@ -1,0 +1,29 @@
+#version 450
+/* LayerNorm over channels per spatial position:
+   y[n,c,y,x] = (x-mean)*gamma[c]/sqrt(var+eps) + beta[c]. One thread per (n,y,x). */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer In { float in_data[]; };
+layout(set = 0, binding = 1) readonly buffer Gamma { float g_data[]; };
+layout(set = 0, binding = 2) readonly buffer Beta { float b_data[]; };
+layout(set = 0, binding = 3) buffer Out { float out_data[]; };
+layout(push_constant) uniform Push { uint count; uint cin; uint hw; float eps; } p;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.count) return;
+    uint pos = idx % p.hw;
+    uint n = idx / p.hw;
+    uint base = n * p.cin * p.hw + pos;
+    float sum = 0.0, sums = 0.0;
+    for (uint c = 0; c < p.cin; c++) {
+        float v = in_data[base + c * p.hw];
+        sum += v; sums += v * v;
+    }
+    float mean = sum / float(p.cin);
+    float var = sums / float(p.cin) - mean * mean;
+    if (var < 0.0) var = 0.0;
+    float inv = 1.0 / sqrt(var + p.eps);
+    for (uint c = 0; c < p.cin; c++) {
+        float v = in_data[base + c * p.hw];
+        out_data[base + c * p.hw] = (v - mean) * inv * g_data[c] + b_data[c];
+    }
+}

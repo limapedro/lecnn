@@ -1271,6 +1271,92 @@ int main(void) {
             if (rv2) lecnn_graph_destroy(rv2);
         }
     }
+    /* 27d. Dilated conv (dilation 2, pad 2) CPU vs Vulkan */
+    {
+        lecnn_graph *qc = NULL, *qv = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 8, 16, 16};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 601; lecnn_tensor_fill_random(&g->slots[in], 0.3f, &sd);
+            g->input_slot = in;
+            uint32_t wsl = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){8, 8, 3, 3});
+            uint32_t bsl = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){8, 1, 1, 1});
+            { uint32_t s2 = 603; lecnn_tensor_fill_random(&g->slots[wsl], 0.2f, &s2); lecnn_tensor_fill_random(&g->slots[bsl], 0.1f, &s2); }
+            g->slots[wsl].flags |= LECNN_TENSOR_WEIGHT; g->slots[bsl].flags |= LECNN_TENSOR_WEIGHT;
+            uint32_t o = lecnn_graph_add_slot(g);
+            lecnn_node nd; memset(&nd, 0, sizeof(nd));
+            nd.op = LECNN_OP_CONV2D; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = wsl; nd.bias = bsl; nd.output = o;
+            nd.stride_h = nd.stride_w = 1; nd.pad_h = nd.pad_w = 2; nd.kernel_h = nd.kernel_w = 2; nd.groups = 1; /* dilation */
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: dilation Vulkan unavailable\n"); lecnn_graph_destroy(g); break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "dilated conv CPU runs" : "dilated conv Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) qc = g; else qv = g;
+        }
+        if (qc && qv) {
+            double d = maxdiff(&qc->slots[qc->output_slot], &qv->slots[qv->output_slot]);
+            printf("  dilation CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-4, "Vulkan dilated conv matches CPU (<1e-4)");
+        }
+        if (qc) lecnn_graph_destroy(qc);
+        if (qv) lecnn_graph_destroy(qv);
+    }
+    /* 27e. ChannelShuffle + SliceCh CPU vs Vulkan */
+    {
+        lecnn_graph *sc2 = NULL, *sv2 = NULL;
+        for (int pass = 0; pass < 2; pass++) {
+            lecnn_graph* g = lecnn_graph_create();
+            uint32_t in = lecnn_graph_add_slot(g);
+            int64_t ish[4] = {1, 8, 8, 8};
+            lecnn_tensor_create(&g->slots[in], LECNN_F32, 4, ish);
+            uint32_t sd = 701; lecnn_tensor_fill_random(&g->slots[in], 0.4f, &sd);
+            g->input_slot = in;
+            lecnn_node nd; uint32_t o;
+            memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_CHANNEL_SHUFFLE; nd.input_count = 1; nd.inputs[0] = in;
+            nd.weight = nd.bias = UINT32_MAX; o = lecnn_graph_add_slot(g); nd.output = o; nd.upscale = 4;
+            lecnn_graph_add_node(g, &nd);
+            memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_SLICE_CH; nd.input_count = 1; nd.inputs[0] = o;
+            nd.weight = nd.bias = UINT32_MAX; uint32_t o2 = lecnn_graph_add_slot(g); nd.output = o2;
+            nd.kernel_h = 2; nd.kernel_w = 6;
+            lecnn_graph_add_node(g, &nd);
+            /* layernorm over channels (4ch after slice) */
+            uint32_t lg = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){4, 1, 1, 1});
+            uint32_t lb2 = lecnn_graph_add_weight(g, LECNN_F32, 4, (int64_t[]){4, 1, 1, 1});
+            for (int k = 0; k < 4; k++) { g->slots[lg].data[k] = 0.5f + 0.25f * k; g->slots[lb2].data[k] = -0.1f * k; }
+            g->slots[lg].flags |= LECNN_TENSOR_WEIGHT; g->slots[lb2].flags |= LECNN_TENSOR_WEIGHT;
+            memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_LAYERNORM_CH; nd.input_count = 1; nd.inputs[0] = o2;
+            nd.weight = lg; nd.bias = lb2; uint32_t o3 = lecnn_graph_add_slot(g); nd.output = o3; nd.alpha = 1e-5f;
+            lecnn_graph_add_node(g, &nd);
+            /* softplus */
+            memset(&nd, 0, sizeof(nd)); nd.op = LECNN_OP_SOFTPLUS; nd.input_count = 1; nd.inputs[0] = o3;
+            nd.weight = nd.bias = UINT32_MAX; uint32_t o4 = lecnn_graph_add_slot(g); nd.output = o4;
+            lecnn_graph_add_node(g, &nd);
+            g->output_slot = o4;
+            lecnn_context* ctx = NULL;
+            lecnn_backend_kind be = pass == 0 ? LECNN_BACKEND_CPU : LECNN_BACKEND_VULKAN;
+            lecnn_status st = lecnn_context_create(&ctx, be);
+            if (pass == 1 && st != LECNN_OK) { printf("SKIP: shuffle/slice Vulkan unavailable\n"); lecnn_graph_destroy(g); break; }
+            st = lecnn_graph_execute(ctx, g);
+            CHECK(st == LECNN_OK, pass == 0 ? "shuffle+slice CPU runs" : "shuffle+slice Vulkan runs");
+            lecnn_context_destroy(ctx);
+            if (pass == 0) sc2 = g; else sv2 = g;
+        }
+        if (sc2 && sv2) {
+            double d = maxdiff(&sc2->slots[sc2->output_slot], &sv2->slots[sv2->output_slot]);
+            printf("  shuffle+slice CPU-vs-Vulkan max diff = %g\n", d);
+            CHECK(d < 1e-6, "Vulkan shuffle+slice matches CPU (<1e-6)");
+        }
+        if (sc2) lecnn_graph_destroy(sc2);
+        if (sv2) lecnn_graph_destroy(sv2);
+    }
     /* 28. GlobalAvgPool + format-v5 save/load round-trip of a zoo graph */
     {
         lecnn_graph *pc = NULL, *pv = NULL;

@@ -68,3 +68,36 @@ Results land in `benchmarks/results_models30.json`.
 2. LayerNorm → ConvNeXt and descendants.
 3. GridSample → optical-flow / deformable alignment models.
 4. Softmax over last dim (spatial) → attention-adjacent heads.
+
+## Measured results (bench_models.py, RX 7600, FP32)
+
+| model | torch ms | lecnn wall ms | lecnn GPU ms | checksum match |
+|---|---:|---:|---:|---|
+| alexnet | 2.438 | 8.792 | 7.943 | True |
+| convnext_tiny | 12.413 | 27.876 | 23.139 | True |
+| deeplabv3_resnet50 | 435.408 | 53.878 | 43.605 | True |
+| densenet121 | 14.463 | 53.849 | 40.885 | True |
+| dncnn | 0.896 | 1.230 | 0.640 | True |
+| edsr_lite | 0.924 | 2.927 | 1.345 | True |
+| efficientnet_b0 | 10.125 | 9.519 | 8.086 | True |
+| espcn_x4 | 0.470 | 2.252 | 0.559 | True |
+| esrgan_g | 20.263 | 154.243 | 152.374 | True |
+| fast_style | 38.160 | 84.649 | 79.950 | True |
+| fcn_resnet50 | 250.135 | 42.158 | 31.984 | True |
+| googlenet | 6.393 | 10.570 | 9.479 | True |
+| lraspp_mobilenet_v3_large | 8.066 | 8.479 | 5.040 | True |
+| mnasnet0_5 | 5.230 | 2.870 | 1.936 | True |
+| mobilenet_v2 | 5.698 | 4.440 | 3.499 | True |
+| mobilenet_v3_small | 5.987 | 3.521 | 2.257 | True |
+| regnet_y_400mf | 8.629 | 6.193 | 5.009 | True |
+| resnet18 | 2.400 | 6.631 | 5.723 | True |
+| resnet50 | 6.308 | 17.662 | 16.914 | True |
+| shufflenet_v2_x1_0 | 7.071 | 3.254 | 2.180 | True |
+| squeezenet1_1 | 2.392 | 2.618 | 2.002 | True |
+| srcnn | 0.424 | 1.714 | 0.932 | True |
+| unet_small | 2.660 | 6.492 | 5.515 | True |
+| vgg16_bn | 6.681 | 27.285 | 26.196 | True |
+| wide_resnet50_2 | 7.752 | 37.742 | 36.895 | True |
+| yolov5_tiny | 1.091 | 1.529 | 0.755 | True |
+
+Not yet converting (detection postprocess: ReduceMin/ReduceMax/NMS-area ops): ssdlite320_mobilenet_v3_large, fasterrcnn_mobilenet_v3_large_320_fpn, fcos_resnet50_fpn, retinanet_resnet50_fpn_v2. Backbones/heads convert; postprocessing does not.

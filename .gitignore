@@ -20,3 +20,7 @@ tmp_*.lecnn
 tmp_ncnn*
 
 tmp_smoke*
+
+__pycache__/
+benchmarks/tmp_bench/
+tmp_bisect*

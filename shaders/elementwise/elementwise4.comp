@@ -1,0 +1,45 @@
+#version 450
+/* Generic vec4 elementwise kernel (count4 = element_count/4).
+   mode: 0 add, 1 mul, 2 sub, 3 div, 4 relu, 5 leaky(alpha), 6 clamp(lo,hi),
+         10 sigmoid, 11 silu, 12 gelu, 13 mish, 14 tanh, 15 hardswish, 16 erf(approx), 17 softplus */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer A { vec4 a_data[]; };
+layout(set = 0, binding = 1) readonly buffer B { vec4 b_data[]; };
+layout(set = 0, binding = 3) buffer Out { vec4 out_data[]; };
+layout(push_constant) uniform Push { uint count4; uint mode; float alpha; float beta; } p;
+vec4 actf(uint mode, vec4 x) {
+    if (mode == 10u) return 1.0 / (1.0 + exp(-x));
+    if (mode == 11u) return x / (1.0 + exp(-x));
+    if (mode == 12u) return 0.5 * x * (1.0 + tanh(0.79788456 * (x + 0.044715 * x * x * x)));
+    if (mode == 13u) return x * tanh(log(1.0 + exp(x)));
+    if (mode == 14u) return tanh(x);
+    if (mode == 15u) {
+        vec4 h = clamp(x * (1.0 / 6.0) + 0.5, 0.0, 1.0);
+        return x * h;
+    }
+    if (mode == 16u) {
+        vec4 ax = abs(x);
+        vec4 t = 1.0 / (1.0 + 0.3275911 * ax);
+        vec4 poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+        vec4 e = 1.0 - exp(-ax * ax) * poly;
+        return e * sign(x);
+    }
+    /* softplus: log(1+exp(x)), x for large x (torch threshold behaviour) */
+    vec4 xc = min(x, vec4(20.0));
+    return mix(log(1.0 + exp(xc)), x, step(vec4(20.0), x));
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count4) return;
+    vec4 a = a_data[i];
+    vec4 r;
+    if (p.mode == 0u) r = a + b_data[i];
+    else if (p.mode == 1u) r = a * b_data[i];
+    else if (p.mode == 2u) r = a - b_data[i];
+    else if (p.mode == 3u) r = a / b_data[i];
+    else if (p.mode == 4u) r = max(a, vec4(0.0));
+    else if (p.mode == 5u) r = mix(a, a * p.alpha, step(vec4(0.0), -a));
+    else if (p.mode == 6u) r = clamp(a, vec4(p.alpha), vec4(p.beta));
+    else r = actf(p.mode, a);
+    out_data[i] = r;
+}

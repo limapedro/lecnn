@@ -61,6 +61,21 @@ compare GPU↔GPU. Run-to-run clock variance on this machine is noticeable
 | ESPCN 720p→2880p (NCNN Vulkan, wall) | — | NCNN FP32 78.9 ms / FP16 76.6 ms |
 | ESRGAN C32/b4 720p→2880p (FP32/FP16 wall) | 1394 / 1558 ms | FP32 3051 ms / FP16 755 ms |
 | FP16 GEMM 2048³ (coop-matrix, wave32-forced) | 7.4 TFLOPS | hipBLASLt ≈ 28–31 TFLOPS |
+| ResNet-18 (224²) | 5.7 ms GPU / 6.6 ms wall | 2.4 ms |
+| MobileNetV3-Small (224²) | 2.3 ms GPU / 3.5 ms wall | 6.0 ms |
+| EfficientNet-B0 (224²) | 8.1 ms GPU / 9.5 ms wall | 10.1 ms |
+| FCN-ResNet50 (256²) | 32.0 ms GPU / 42.2 ms wall | 250 ms |
+| DeepLabV3-ResNet50 (256²) | 43.6 ms GPU / 53.9 ms wall | 435 ms |
+| ConvNeXt-Tiny (224²) | 23.1 ms GPU / 27.9 ms wall | 12.4 ms |
+
+**30-model zoo:** 26/30 canonical CNNs (classification, segmentation, SR/restoration,
+style, YOLO-style detection) convert from PyTorch/ONNX and match torch checksums —
+full table in `docs/MODELS30.md`, per-op numbers in `docs/OP_BENCH.md`, harness in
+`benchmarks/bench_models.py`. The 4 remaining failures are detection *postprocessing*
+(ReduceMin/Max/NMS-area ops); backbones and heads convert. LeCNN beats PyTorch-ROCm
+wall time on MobileNetV3, EfficientNet-B0, RegNet, ShuffleNet, MNASNet, FCN and
+DeepLabV3 on this machine (ROCm is weak on several of these shapes); dense-conv
+throughput (SGEMM paths) remains ~4–6× behind MIOpen.
 
 History of the big wins: batched single-submission dispatch; persistent staging
 (HOST_CACHED readback — write-combined download cost 11 ms/4 MB and most of

@@ -32,6 +32,10 @@ typedef enum lecnn_op {
     LECNN_OP_SUB = 23,
     LECNN_OP_DIV = 24,
     LECNN_OP_ERF = 25,
+    LECNN_OP_SLICE_CH = 26,       /* channel slice [kernel_h, kernel_w) (kernel fields reused) */
+    LECNN_OP_CHANNEL_SHUFFLE = 27, /* upscale = group count g */
+    LECNN_OP_SOFTPLUS = 28,
+    LECNN_OP_LAYERNORM_CH = 29,    /* over channels per spatial pos; weight=gamma, bias=beta, alpha=eps */
 } lecnn_op;
 
 typedef struct lecnn_node {
@@ -49,8 +53,8 @@ typedef struct lecnn_node {
     float    alpha;           /* LeakyReLU slope; Clamp min */
     float    beta;            /* Clamp max */
     uint32_t upscale;         /* PixelShuffle factor / Resize mode / Transpose packed perm */
-    uint32_t kernel_h;        /* MAXPOOL/AVGPOOL kernel height; RESIZE output height */
-    uint32_t kernel_w;        /* MAXPOOL/AVGPOOL kernel width;  RESIZE output width */
+    uint32_t kernel_h;        /* POOL kernel height; RESIZE output height; CONV2D dilation_h (0/1 = none) */
+    uint32_t kernel_w;        /* POOL kernel width;  RESIZE output width;  CONV2D dilation_w (0/1 = none) */
     uint32_t axis;            /* Concat axis (1 = channel, NCHW) */
 } lecnn_node;
 

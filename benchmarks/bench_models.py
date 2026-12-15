@@ -277,16 +277,16 @@ class YOLOv5Tiny(nn.Module):
     """YOLOv5-style backbone+neck (raw detection outputs, no postprocess)."""
     def __init__(self, c=32):
         super().__init__()
-        def conv(i, o, k=3, s=1):
-            return nn.Sequential(nn.Conv2d(i, o, k, s, k // 2), nn.BatchNorm2d(o), nn.SiLU())
-        self.stem = conv(3, c, 6, 2)
+        def conv(i, o, k=3, s=1, p=None):
+            return nn.Sequential(nn.Conv2d(i, o, k, s, k // 2 if p is None else p), nn.BatchNorm2d(o), nn.SiLU())
+        self.stem = conv(3, c, 6, 2, p=2)
         self.stage1 = conv(c, c * 2, 3, 2)
         self.stage2 = conv(c * 2, c * 4, 3, 2)
         self.stage3 = conv(c * 4, c * 4, 3, 2)
         self.spp = nn.Sequential(conv(c * 4, c * 2, 1), nn.MaxPool2d(5, stride=1, padding=2),
                                  nn.MaxPool2d(9, stride=1, padding=4))
-        self.neck_up = conv(c * 4, c * 2, 1)
-        self.fuse2 = conv(c * 4, c * 2)
+        self.neck_up = conv(c * 2, c * 2, 1)
+        self.fuse2 = conv(c * 6, c * 2)
         self.head3 = nn.Conv2d(c * 2, 3 * (5 + 20), 1)
 
     def forward(self, x):
@@ -337,10 +337,10 @@ def model_registry():
     ]
     for name, b in cls:
         R.append((name, "classification", b, 3, 224, 224))
-    R.append(("ssdlite320_mobilenet_v3", "detection",
-              lambda: D.ssdlite320_mobilenet_v3(weights=None, weights_backbone=None), 3, 320, 320))
-    R.append(("fasterrcnn_mobilenet_v3_fpn", "detection",
-              lambda: D.fasterrcnn_mobilenet_v3_fpn(weights=None, weights_backbone=None), 3, 320, 320))
+    R.append(("ssdlite320_mobilenet_v3_large", "detection",
+              lambda: D.ssdlite320_mobilenet_v3_large(weights=None, weights_backbone=None), 3, 320, 320))
+    R.append(("fasterrcnn_mobilenet_v3_large_320_fpn", "detection",
+              lambda: D.fasterrcnn_mobilenet_v3_large_320_fpn(weights=None, weights_backbone=None), 3, 320, 320))
     R.append(("fcos_resnet50_fpn", "detection",
               lambda: D.fcos_resnet50_fpn(weights=None, weights_backbone=None), 3, 320, 320))
     R.append(("retinanet_resnet50_fpn_v2", "detection",
