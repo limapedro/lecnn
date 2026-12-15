@@ -185,42 +185,54 @@ static int trainer_gpu_backward_conv(lecnn_trainer* tr, lecnn_context* ctx, lecn
     uint32_t cout = (uint32_t)w_t->shape[0], kh = (uint32_t)w_t->shape[2], kw = (uint32_t)w_t->shape[3];
     uint32_t hout = (uint32_t)out_t->shape[2], wout = (uint32_t)out_t->shape[3];
     uint32_t ktot = cin * kh * kw, hwout = hout * wout;
-    if (is16) { if ((cout % 64) || (ktot % 64) || (hwout % 64)) return 0; }
-    /* FP32 SGEMM backward tiles are bounds-guarded: any cout/ktot/HW eligible */
-    /* masked gout (fused relu); FP16-packed or FP32 upload */
+    /* Coop FP16 backward only at %64 shapes; otherwise FP32 SGEMM backward
+       (bounds-guarded tiles, any shape) with FP16->FP32 convert scratches. */
+    int coop_ok = is16 && !((cout % 64) || (ktot % 64) || (hwout % 64));
+    int use_sgemm = !coop_ok;
+    /* masked gout (fused relu); FP16-packed (coop) or FP32 (sgemm) upload */
     int64_t gon = lecnn_tensor_numel(out_t);
-    void* pack = malloc((size_t)gon * (is16 ? 2 : 4));
+    void* pack = malloc((size_t)gon * (coop_ok ? 2 : 4));
     if (!pack) return -1;
     for (int64_t i = 0; i < gon; i++) {
         float v = go[i];
         if (nd->relu && out_act[i] <= 0.0f) v = 0.0f;
-        if (is16) ((uint16_t*)pack)[i] = lecnn_float_to_half(v);
+        if (coop_ok) ((uint16_t*)pack)[i] = lecnn_float_to_half(v);
         else ((float*)pack)[i] = v;
     }
-    vk_buffer* goutb = vk_buffer_acquire(vk, (size_t)gon * (is16 ? 2 : 4));
+    vk_buffer* goutb = vk_buffer_acquire(vk, (size_t)gon * (coop_ok ? 2 : 4));
+    vk_buffer* xbuf32 = (use_sgemm && is16) ? vk_buffer_acquire(vk, (size_t)cin * hin * win * 4) : NULL;
+    vk_buffer* wbuf32 = (use_sgemm && is16) ? vk_buffer_acquire(vk, (size_t)cout * ktot * 4) : NULL;
     vk_buffer* gwbuf = vk_buffer_acquire(vk, (size_t)cout * ktot * 4);
     vk_buffer* gimg = vk_buffer_acquire(vk, (size_t)ktot * hwout * 4);
     vk_buffer* gxbuf = vk_buffer_acquire(vk, (size_t)cin * hin * win * 4);
     vk_buffer* gbbuf = (nd->bias != UINT32_MAX) ? vk_buffer_acquire(vk, (size_t)cout * 4) : NULL;
-    int ok = goutb && gwbuf && gimg && gxbuf && (!nd->bias || nd->bias == UINT32_MAX || gbbuf);
+    int ok = goutb && gwbuf && gimg && gxbuf && (!nd->bias || nd->bias == UINT32_MAX || gbbuf) &&
+             (coop_ok || !is16 || (xbuf32 && wbuf32));
     lecnn_status st = LECNN_ERR_BACKEND;
     /* One GPU batch for all backward kernels, then one bulk download. */
     int want_gw = ok && tr->pgrads[nd->weight] != NULL;
     int want_gb = ok && nd->bias != UINT32_MAX && tr->pgrads[nd->bias] != NULL;
+    vk_buffer* xsrc = (vk_buffer*)in_t->device_buffer;
+    vk_buffer* wsrc = (vk_buffer*)w_t->device_buffer;
     if (ok && vk_batch_begin(vk) != LECNN_OK) ok = 0;
-    if (ok && vk_upload(vk, goutb, pack, (size_t)gon * (is16 ? 2 : 4)) == LECNN_OK)
-        st = is16 ? vk_dispatch_gradw_gemm_f16(vk, goutb, (vk_buffer*)in_t->device_buffer, gwbuf,
+    if (ok && use_sgemm && is16) { /* FP16 acts/weights -> FP32 scratches for SGEMM backward */
+        if (vk_dispatch_convert_f16_to_f32(vk, xsrc, xbuf32, (uint64_t)cin * hin * win) != LECNN_OK ||
+            vk_dispatch_convert_f16_to_f32(vk, wsrc, wbuf32, (uint64_t)cout * ktot) != LECNN_OK) ok = 0;
+        else { xsrc = xbuf32; wsrc = wbuf32; }
+    }
+    if (ok && vk_upload(vk, goutb, pack, (size_t)gon * (coop_ok ? 2 : 4)) == LECNN_OK)
+        st = coop_ok ? vk_dispatch_gradw_gemm_f16(vk, goutb, xsrc, gwbuf,
                                         cin, hin, win, hout, wout, cout, kh, kw, nd->pad_h, nd->pad_w)
-                  : vk_dispatch_gradw_sgemm(vk, goutb, (vk_buffer*)in_t->device_buffer, gwbuf,
+                  : vk_dispatch_gradw_sgemm(vk, goutb, xsrc, gwbuf,
                                         cin, hin, win, hout, wout, cout, kh, kw, nd->pad_h, nd->pad_w);
     if (ok && st == LECNN_OK && want_gb) {
-        lecnn_status gst = is16 ? vk_dispatch_reduce_bias_grad(vk, goutb, gbbuf, cout, hwout)
+        lecnn_status gst = coop_ok ? vk_dispatch_reduce_bias_grad(vk, goutb, gbbuf, cout, hwout)
                                 : vk_dispatch_reduce_bias_grad_f32(vk, goutb, gbbuf, cout, hwout);
         if (gst != LECNN_OK) { ok = 0; st = gst; }
     }
     if (ok && st == LECNN_OK) {
-        st = is16 ? vk_dispatch_gradx_gemm_f16(vk, (vk_buffer*)w_t->device_buffer, goutb, gimg, cout, ktot, hwout)
-                  : vk_dispatch_gradx_sgemm(vk, (vk_buffer*)w_t->device_buffer, goutb, gimg, cout, ktot, hwout);
+        st = coop_ok ? vk_dispatch_gradx_gemm_f16(vk, wsrc, goutb, gimg, cout, ktot, hwout)
+                  : vk_dispatch_gradx_sgemm(vk, wsrc, goutb, gimg, cout, ktot, hwout);
         if (st == LECNN_OK) st = vk_dispatch_col2im(vk, gimg, gxbuf, cin, hin, win, hout, wout, kh, kw, nd->pad_h, nd->pad_w);
         if (st != LECNN_OK) ok = 0;
     }
@@ -250,6 +262,9 @@ static int trainer_gpu_backward_conv(lecnn_trainer* tr, lecnn_context* ctx, lecn
         }
         free(host);
     }
+    vk_batch_end(vk); /* restore non-batching state on all paths */
+    if (xbuf32) vk_buffer_release(vk, xbuf32);
+    if (wbuf32) vk_buffer_release(vk, wbuf32);
     if (goutb) vk_buffer_release(vk, goutb);
     if (gwbuf) vk_buffer_release(vk, gwbuf);
     if (gimg) vk_buffer_release(vk, gimg);
