@@ -11,6 +11,7 @@ layout(push_constant) uniform Push {
     uint cin, hin, win, hout, wout;
     uint kh, kw;
     int pad_h, pad_w;
+    uint nchunks; /* split-K over HW: workgroup z writes partial z to GW[z*cout*ktot] */
 } p;
 shared float As[64 * 20];
 shared float Bs[16 * 68];
@@ -22,14 +23,17 @@ void main() {
     uint n0 = gl_WorkGroupID.y * 64u;   /* ktot tile */
     float acc[4][4];
     for (uint i = 0; i < 4u; i++) for (uint j = 0; j < 4u; j++) acc[i][j] = 0.0;
-    uint nsteps = (p.hwout + 15u) >> 4;
+    uint chunk_hw = (p.hwout + p.nchunks - 1u) / p.nchunks;
+    uint hw_begin = gl_WorkGroupID.z * chunk_hw;
+    uint hw_end = min(p.hwout, hw_begin + chunk_hw);
+    uint nsteps = (hw_end > hw_begin) ? ((hw_end - hw_begin + 15u) >> 4) : 0u;
     for (uint step = 0; step < nsteps; step++) {
-        uint hw0 = step * 16u;
+        uint hw0 = hw_begin + step * 16u;
         /* A tile [64][16] = gout[cout][hw] */
         for (uint idx = tid; idx < 1024u; idx += 256u) {
             uint m = idx >> 4;
             uint kk = idx & 15u;
-            As[m * 20u + kk] = (m0 + m < p.cout && hw0 + kk < p.hwout) ? g_data[(m0 + m) * p.hwout + hw0 + kk] : 0.0;
+            As[m * 20u + kk] = (m0 + m < p.cout && hw0 + kk < hw_end) ? g_data[(m0 + m) * p.hwout + hw0 + kk] : 0.0;
         }
         /* B tile [16][64] = col[hw][k] gathered from x */
         for (uint idx = tid; idx < 1024u; idx += 256u) {
@@ -37,7 +41,7 @@ void main() {
             uint nn = idx & 63u;
             uint kg = n0 + nn;
             float v = 0.0;
-            if (hw0 + kk < p.hwout && kg < p.ktot) {
+            if (hw0 + kk < hw_end && kg < p.ktot) {
                 uint ic = kg / (p.kh * p.kw);
                 uint s = kg - ic * p.kh * p.kw;
                 uint ky = s / p.kw;
@@ -73,6 +77,6 @@ void main() {
         for (uint j = 0; j < 4u; j++) {
             uint mm = m0 + ty + i, nn = n0 + tx + j;
             if (mm < p.cout && nn < p.ktot)
-                gw_data[mm * p.ktot + nn] = acc[i][j];
+                gw_data[gl_WorkGroupID.z * p.cout * p.ktot + mm * p.ktot + nn] = acc[i][j];
         }
 }

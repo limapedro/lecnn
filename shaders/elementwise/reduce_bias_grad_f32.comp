@@ -1,14 +1,23 @@
 #version 450
-/* gbias[oc] = sum over HW of gout[oc, :] (FP32 variant). One thread per channel. */
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+/* gbias[oc] = sum over HW of gout[oc, :] (FP32). One workgroup (256 threads)
+   per output channel: strided partials + shared tree reduction. */
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer Gout { float go_data[]; };
 layout(set = 0, binding = 3) buffer GB { float gb_data[]; };
 layout(push_constant) uniform Push { uint cout; uint hw; } p;
+shared float red[256];
 void main() {
-    uint oc = gl_GlobalInvocationID.x;
+    uint oc = gl_WorkGroupID.x;
     if (oc >= p.cout) return;
-    float acc = 0.0;
+    uint tid = gl_LocalInvocationID.x;
     uint base = oc * p.hw;
-    for (uint i = 0; i < p.hw; i++) acc += go_data[base + i];
-    gb_data[oc] = acc;
+    float acc = 0.0;
+    for (uint i = tid; i < p.hw; i += 256u) acc += go_data[base + i];
+    red[tid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    if (tid == 0u) gb_data[oc] = red[0];
 }

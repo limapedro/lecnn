@@ -1,5 +1,17 @@
 #include "lecnn/training.h"
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+static double tr_now_ms(void) {
+    struct timespec ts; timespec_get(&ts, TIME_UTC);
+    return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+static int tr_prof(void) {
+    static int p = -1;
+    if (p < 0) p = getenv("LECNN_PROFILE") ? 1 : 0;
+    return p;
+}
 #ifdef LECNN_WITH_VULKAN
 #include "../core/context_internal.h"
 #include "vk_backend_internal.h"
@@ -166,9 +178,12 @@ static float* ensure_grad(lecnn_trainer* tr, uint32_t slot) {
 }
 static int grad_add(lecnn_trainer* tr, uint32_t slot, const float* src, int64_t n);
 #ifdef LECNN_WITH_VULKAN
+static double g_bwd_gpu_ms = 0, g_bwd_cpu_ms = 0;
+static int g_bwd_gpu_calls = 0, g_bwd_cpu_calls = 0;
 /* GPU FP16 conv backward via GEMMs. Returns 1=done, 0=fallback to CPU, -1=error. */
 static int trainer_gpu_backward_conv(lecnn_trainer* tr, lecnn_context* ctx, lecnn_node* nd,
                                      const float* go, const float* out_act) {
+    double tb0 = tr_prof() ? tr_now_ms() : 0;
     if (ctx->backend != LECNN_BACKEND_VULKAN || !ctx->vk) return 0;
     vk_ctx* vk = (vk_ctx*)ctx->vk;
     lecnn_graph* g = tr->graph;
@@ -271,7 +286,9 @@ static int trainer_gpu_backward_conv(lecnn_trainer* tr, lecnn_context* ctx, lecn
     if (gxbuf) vk_buffer_release(vk, gxbuf);
     if (gbbuf) vk_buffer_release(vk, gbbuf);
     free(pack);
+    if (tr_prof()) g_bwd_gpu_ms += tr_now_ms() - tb0;
     if (!ok) return (st == LECNN_ERR_UNSUPPORTED) ? 0 : -1;
+    g_bwd_gpu_calls++;
     return 1;
 }
 #endif
@@ -329,6 +346,7 @@ void lecnn_trainer_set_loss(lecnn_trainer* tr, lecnn_loss_kind kind, float eps) 
 static float trainer_accumulate_impl(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tensor* target, const float* grad_out) {
     if (!tr || !ctx || (target == NULL) == (grad_out == NULL)) return -1.0f;
     if (target && !target->data) return -1.0f;
+    double tp0 = tr_prof() ? tr_now_ms() : 0, tp1, tp2, tp3;
     lecnn_graph* g = tr->graph;
     /* pack masters -> compute slots */
     for (uint32_t s = 0; s < tr->nslots; s++) {
@@ -344,7 +362,9 @@ static float trainer_accumulate_impl(lecnn_trainer* tr, lecnn_context* ctx, cons
     /* zero activation grads */
     for (uint32_t s = 0; s < tr->nslots; s++)
         if (tr->grads[s]) memset(tr->grads[s], 0, (size_t)tr->grad_n[s] * sizeof(float));
+    tp1 = tr_prof() ? tr_now_ms() : 0;
     if (lecnn_graph_forward_save(ctx, g) != LECNN_OK) return -1.0f;
+    tp2 = tr_prof() ? tr_now_ms() : 0;
 
     lecnn_tensor* out_t = &g->slots[g->output_slot];
     lecnn_tensor tmp_out; memset(&tmp_out, 0, sizeof(tmp_out));
@@ -384,6 +404,7 @@ static float trainer_accumulate_impl(lecnn_trainer* tr, lecnn_context* ctx, cons
                     int gr = trainer_gpu_backward_conv(tr, ctx, nd, go, out_act);
                     if (gr > 0) { lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act); break; }
                     if (gr < 0) { lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act); lecnn_tensor_release(&tmp_out); return -1.0f; }
+                    g_bwd_cpu_calls++;
                 }
 #endif
                 /* fused relu mask from post-activation (monotonic) */
@@ -482,6 +503,10 @@ static float trainer_accumulate_impl(lecnn_trainer* tr, lecnn_context* ctx, cons
         lecnn_tensor_release(&tin); lecnn_tensor_release(&tw); lecnn_tensor_release(&tout_act);
     }
     lecnn_tensor_release(&tmp_out);
+    if (tr_prof()) {
+        tp3 = tr_now_ms();
+        fprintf(stderr, "[train-prof] pack=%.3f fwd=%.3f loss+bwd=%.3f ms\n", tp1 - tp0, tp2 - tp1, tp3 - tp2);
+    }
     return loss;
 }
 
@@ -491,6 +516,11 @@ float lecnn_trainer_accumulate(lecnn_trainer* tr, lecnn_context* ctx,
 }
 void lecnn_trainer_apply(lecnn_trainer* tr) {
     if (!tr) return;
+    if (tr_prof()) {
+        fprintf(stderr, "[train-prof] gpu-bwd convs=%d calls=%d (cpu-fallback convs=%d)\n",
+                g_bwd_gpu_calls, (int)g_bwd_gpu_ms, g_bwd_cpu_calls);
+        g_bwd_gpu_ms = 0; g_bwd_cpu_ms = 0; g_bwd_gpu_calls = 0; g_bwd_cpu_calls = 0;
+    }
     for (uint32_t s = 0; s < tr->nslots; s++) {
         if (!tr->masters[s]) continue;
         int64_t n = lecnn_tensor_numel(&tr->graph->slots[s]);
@@ -505,8 +535,11 @@ const float* lecnn_trainer_input_grad(const lecnn_trainer* tr, int64_t* numel_ou
     return tr->grads[s];
 }
 float lecnn_trainer_step(lecnn_trainer* tr, lecnn_context* ctx, const lecnn_tensor* target) {
+    double t0 = tr_prof() ? tr_now_ms() : 0;
     float loss = trainer_accumulate_impl(tr, ctx, target, NULL);
     if (loss < 0) return loss;
+    double t1 = tr_prof() ? tr_now_ms() : 0;
     lecnn_trainer_apply(tr);
+    if (tr_prof()) fprintf(stderr, "[train-prof] apply=%.3f ms (accumulate %.3f)\n", tr_now_ms() - t1, t1 - t0);
     return loss;
 }
