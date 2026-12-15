@@ -16,6 +16,7 @@ layout(push_constant) uniform Push {
     uint kh, kw;
     int pad_h, pad_w;
     uint relu;
+    uint grid_m, grid_n;
 } p;
 
 /* padded strides: 20 and 68 floats (bank-conflict spreading) */
@@ -26,8 +27,16 @@ void main() {
     uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x; /* 0..255 */
     uint tx = gl_LocalInvocationID.x * 4u;   /* col base within tile */
     uint ty = gl_LocalInvocationID.y * 8u;   /* row base within tile (8 rows/thread) */
-    uint m0 = gl_WorkGroupID.x * 128u;
-    uint n0 = gl_WorkGroupID.y * 64u;
+    uint wgflat = gl_WorkGroupID.x;
+    uint group_tiles = 4u * p.grid_n;
+    uint group_id = wgflat / group_tiles;
+    uint first_m = group_id * 4u;
+    uint group_size_m = min(4u, p.grid_m - first_m);
+    uint local = wgflat - group_id * group_tiles;
+    uint tile_m = first_m + (local % group_size_m);
+    uint tile_n = local / group_size_m;
+    uint m0 = tile_m * 128u;
+    uint n0 = tile_n * 64u;
 
     float acc[8][4];
     for (uint i = 0; i < 8u; i++) for (uint j = 0; j < 4u; j++) acc[i][j] = 0.0;

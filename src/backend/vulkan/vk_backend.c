@@ -811,14 +811,19 @@ lecnn_status vk_dispatch_conv(vk_ctx* c, vk_buffer* in, vk_buffer* w, vk_buffer*
     /* SGEMM implicit GEMM for eligible dense stride-1 shapes (n==1). */
     if (grp == 1 && sh == 1 && sw == 1 && n == 1 && bias &&
         cout % 64 == 0 && (hout * wout) % 64 == 0 && (cin * kh * kw) % 16 == 0) {
-        typedef struct { conv_gemm_push_t g; uint32_t relu; } sgemm_push_t;
-        sgemm_push_t sp = { { cout, hout * wout, cin * kh * kw, cin, h, wd, hout, wout, kh, kw, ph, pw }, relu };
-        if (c->pipe_sgemm128 && cout % 128 == 0)
+        typedef struct { conv_gemm_push_t g; uint32_t relu; uint32_t grid_m, grid_n; } sgemm_push_t;
+        if (c->pipe_sgemm128 && cout % 128 == 0) {
+            sgemm_push_t sp = { { cout, hout * wout, cin * kh * kw, cin, h, wd, hout, wout, kh, kw, ph, pw }, relu,
+                                cout / 128, (hout * wout) / 64 };
             return dispatch(c, c->pipe_sgemm128, w, in, bias, out, NULL, &sp, sizeof(sp),
-                            (cout / 128), (hout * wout / 64), 1);
-        if (c->pipe_sgemm)
+                            (cout / 128) * ((hout * wout) / 64), 1, 1);
+        }
+        if (c->pipe_sgemm) {
+            sgemm_push_t sp = { { cout, hout * wout, cin * kh * kw, cin, h, wd, hout, wout, kh, kw, ph, pw }, relu,
+                                cout / 64, (hout * wout) / 64 };
             return dispatch(c, c->pipe_sgemm, w, in, bias, out, NULL, &sp, sizeof(sp),
-                            (cout / 64), (hout * wout / 64), 1);
+                            (cout / 64) * ((hout * wout) / 64), 1, 1);
+        }
     }
     /* NOTE: the shared-memory tiled kernel (pipe_conv_tiled) is DISABLED:
        on AMDVLK it deterministically corrupts outputs for oc-groups >= 1 in
